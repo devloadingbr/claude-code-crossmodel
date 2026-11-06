@@ -131,6 +131,11 @@ describe('codex args', () => {
     const pequeno = codex.args({ ...CTX, model: 'm', prompt: 'PROMPT' });
     assert.equal(pequeno.at(-1), 'PROMPT');
     assert.equal(codex.stdin({ ...CTX, prompt: 'PROMPT' }), undefined);
+    // the read-only fallback runs through claude: same rule, the prompt leaves argv
+    const claude = BUILTIN_PROVIDERS.claude;
+    assert.ok(!claude.args({ ...CTX, model: 'm', prompt: grande }).includes(grande));
+    assert.equal(claude.stdin({ ...CTX, prompt: grande }), grande);
+    assert.ok(claude.args({ ...CTX, model: 'm', prompt: 'PROMPT' }).includes('PROMPT'));
   });
 
   it('puts the prompt last', () => {
