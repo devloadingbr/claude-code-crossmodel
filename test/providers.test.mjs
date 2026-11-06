@@ -10,6 +10,7 @@ import {
   capabilityError,
   extractJSON,
   extractCode,
+  ARGV_PROMPT_MAX,
 } from '../lib/providers.mjs';
 
 const CTX = {
@@ -121,6 +122,16 @@ describe('BUILTIN_MODELS / BUILTIN_PROVIDERS', () => {
 
 describe('codex args', () => {
   const codex = BUILTIN_PROVIDERS.codex;
+
+  it('a prompt above ARGV_PROMPT_MAX bytes goes through stdin (`-`), a small one stays in argv', () => {
+    const grande = 'é'.repeat(ARGV_PROMPT_MAX / 2 + 1); // 2 bytes each: over the cap in bytes, under it in chars
+    const args = codex.args({ ...CTX, model: 'm', prompt: grande });
+    assert.equal(args.at(-1), '-');
+    assert.equal(codex.stdin({ ...CTX, prompt: grande }), grande);
+    const pequeno = codex.args({ ...CTX, model: 'm', prompt: 'PROMPT' });
+    assert.equal(pequeno.at(-1), 'PROMPT');
+    assert.equal(codex.stdin({ ...CTX, prompt: 'PROMPT' }), undefined);
+  });
 
   it('puts the prompt last', () => {
     const args = codex.args({ ...CTX, model: 'gpt-5.6-luna', prompt: 'PROMPT' });
