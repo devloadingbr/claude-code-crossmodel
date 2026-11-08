@@ -316,6 +316,30 @@ test('consolidação: uma execução com effort_consolidacao; falhar dá exit 1'
   });
 });
 
+test('T765: a consolidação roda no alias_consolidacao; as fatias seguem no alias', async () => {
+  await comRepo(2, async (cwd) => {
+    const c = relogioFalso();
+    const jobs = [];
+    const lancar = async (job) => {
+      jobs.push(job);
+      if (job.effort === 'max') {
+        writeFileSync(path.join(cwd, '.work', 'enxame', 'ex-abc', 'relatorio.md'), '# rel\n');
+        return { codigo: 0, stderr: '', log: '' };
+      }
+      return bom(job, cwd);
+    };
+    const r = await rodarEnxame(plano(cwd, { consolidar: true, alias_consolidacao: 'terra61' }), { lancar, relogio: c.relogio, dormir: c.dormir, aliases: ['luna6', 'terra61'] });
+    assert.equal(r.codigo, 0, r.linhas.join('\n'));
+    assert.deepEqual(jobs.filter((j) => j.effort === 'max').map((j) => j.alias), ['terra61']);
+    assert.ok(jobs.filter((j) => j.effort !== 'max').every((j) => j.alias === 'luna6'));
+    const desconhecido = await rodarEnxame(plano(cwd, { alias_consolidacao: 'nenhum', id: 'ex-ghi', saida: path.join(cwd, '.work', 'enxame', 'ex-ghi') }), {
+      lancar: async () => { throw new Error('não devia lançar'); }, relogio: c.relogio, dormir: c.dormir, aliases: ['luna6', 'terra61'],
+    });
+    assert.equal(desconhecido.codigo, 2);
+    assert.match(desconhecido.linhas[0], /alias_consolidacao/);
+  });
+});
+
 test('alvo vazio, plano inválido e alias desconhecido saem com 2', async () => {
   await comRepo(1, async (cwd) => {
     const c = relogioFalso();
