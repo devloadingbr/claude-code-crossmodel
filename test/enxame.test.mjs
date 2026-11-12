@@ -6,6 +6,7 @@ import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, exist
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
+  divergencias,
   fatiar, validarFatia, juntar, ajustarPool, criarPool, resumo, rodarEnxame, validarPlano,
   carregarPreset, listarAlvo, extrairSessao, ehLimiteDeTaxa, LIMITE_RESUMO, ESPERA_LIMITE_MS, PISO_POOL, LIMITE_TENTATIVAS,
 } from '../lib/enxame.mjs';
@@ -560,6 +561,30 @@ test('livre (T872): arquivo vazio é válido, conta como "fatia sem item" e não
     assert.match(txt, /2 fatias, 2 ok, 0 retomadas, 0 falhas/);
     assert.match(txt, /fatias sem item: 1/);
   });
+});
+
+test('livre (T872 r2): fatia que não grava o arquivo continua falhando (vazio é válido, ausente não)', async () => {
+  await comRepo(2, async (cwd) => {
+    const c = relogioFalso();
+    let chamadas = 0;
+    const lancar = async (job) => {
+      chamadas++;
+      const { arquivos, saida } = lerPrompt(job.prompt);
+      // a fatia do a01 nunca grava a saída; a do a02 grava um item
+      if (!arquivos[0].endsWith('a01.ts')) writeFileSync(path.join(cwd, saida), `${JSON.stringify({ item: 'T1', resposta: 'JA_FEITA' })}\n`);
+      return { codigo: 0, stderr: '', log: '' };
+    };
+    const r = await rodarEnxame(plano(cwd, { proposito: 'livre' }), { lancar, relogio: c.relogio, dormir: c.dormir });
+    const txt = r.linhas.join('\n');
+    assert.equal(chamadas, 3, 'a01 retomada uma vez');
+    assert.match(txt, /1 falhas/);
+    assert.doesNotMatch(txt, /fatias sem item/);
+  });
+});
+
+test('livre (T872 r2): divergência compara a resposta como o placar (trim e caixa)', () => {
+  assert.deepEqual(divergencias([{ item: 'T1', resposta: 'ok' }, { item: 'T1', resposta: ' OK ' }]), []);
+  assert.deepEqual(divergencias([{ item: 'T1', resposta: 'ok' }, { item: 'T1', resposta: 'NAO' }]), [['T1', ['ok', 'NAO']]]);
 });
 
 test('livre (T872): o prompt do preset manda gravar arquivo vazio sem item e limita a checagem da citação a evidencia', () => {
