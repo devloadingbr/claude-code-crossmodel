@@ -503,8 +503,7 @@ test('livre (T872): linha com item e resposta passa sem arquivo; sem item ou sem
     assert.equal(r.ok, false, JSON.stringify(ruim));
     assert.match(r.motivos.join(' '), /sem a\(s\) chave\(s\): (item|resposta)/);
   }
-  // arquivo vazio não é resposta; citação inexistente em evidencia reprova, mas texto de item/resposta não é checado
-  assert.equal(validarFatia([], ['.work/tarefas.md'], p.valor, lerDe({})).ok, false);
+  // citação inexistente em evidencia reprova, mas texto de item/resposta não é checado
   assert.equal(validarFatia([JSON.stringify({ item: 'T1', resposta: 'X', evidencia: 'docs/fantasma.md:9' })], [], p.valor, lerDe({})).ok, false);
   assert.equal(validarFatia([JSON.stringify({ item: 'src/z.ts:99', resposta: 'ver src/z.ts:99' })], [], p.valor, lerDe({})).ok, true);
 });
@@ -518,10 +517,55 @@ test('livre (T872): o junto não funde itens que só repartem um campo extra, e 
     { item: 'T3', resposta: 'OBSOLETA' },
     { item: 'T4', resposta: 'JA_FEITA' },
     { item: 'T1', resposta: 'JA_FEITA', veredito: 'x' },
-  ]]);
+  ]], { livre: true });
   assert.equal(linhas.length, 4);
   const saida = resumo({ id: 'ex-a', fatias: [], linhas, preset: p, juntado: '/j.jsonl', relatorio: null, consolidacao: 'x' }).join('\n');
   assert.match(saida, /placar \(resposta\): JA_FEITA 3 · OBSOLETA 1/);
+});
+
+test('livre (T872): mesmo item com respostas diferentes fica nas duas linhas e o placar mostra a divergência', () => {
+  const p = carregarPreset('livre').valor;
+  const linhas = juntar([
+    [{ item: 'T1', resposta: 'JA_FEITA' }, { item: 'T2', resposta: 'OBSOLETA' }, { item: 'T3', resposta: 'A' }],
+    [{ item: ' T1 ', resposta: 'OBSOLETA' }, { item: 'T2', resposta: ' OBSOLETA ' }, { item: 'T1', resposta: 'JA_FEITA ' }, { item: 'T3', resposta: 'B' }],
+  ], { livre: true });
+  // T2 repetido (com trim) cai; T1 com duas respostas fica nas duas linhas; o rótulo original é mantido
+  assert.deepEqual(linhas.map((l) => [l.item, l.resposta]), [['T1', 'JA_FEITA'], ['T2', 'OBSOLETA'], ['T3', 'A'], [' T1 ', 'OBSOLETA'], ['T3', 'B']]);
+  const saida = resumo({ id: 'ex-a', fatias: [], linhas, preset: p, juntado: '/j.jsonl', relatorio: null, consolidacao: 'x' }).join('\n');
+  assert.match(saida, /itens com respostas divergentes: 2\n {2}T1 → JA_FEITA \| OBSOLETA\n {2}T3 → A \| B/);
+  // sem divergência o placar diz 0; caixa da resposta só na contagem
+  const limpo = resumo({ id: 'ex-a', fatias: [], linhas: [{ item: 'A', resposta: 'ok' }, { item: 'B', resposta: ' OK' }], preset: p, juntado: '/j', relatorio: null, consolidacao: 'x' }).join('\n');
+  assert.match(limpo, /placar \(resposta\): ok 2/); // 'ok' e ' OK' contam juntos, com o primeiro rótulo
+  assert.match(limpo, /itens com respostas divergentes: 0/);
+});
+
+test('livre (T872): arquivo vazio é válido, conta como "fatia sem item" e não é falha nem gasta retomada', async () => {
+  const p = carregarPreset('livre');
+  assert.equal(validarFatia([], ['.work/tarefas.md'], p.valor, lerDe({})).ok, true);
+  assert.equal(validarFatia([''], ['.work/tarefas.md'], p.valor, lerDe({})).ok, true);
+  await comRepo(2, async (cwd) => {
+    const c = relogioFalso();
+    let chamadas = 0;
+    const lancar = async (job) => {
+      chamadas++;
+      const { arquivos, saida } = lerPrompt(job.prompt);
+      // a fatia do a01 não tem item; a do a02 tem um
+      writeFileSync(path.join(cwd, saida), arquivos[0].endsWith('a01.ts') ? '' : `${JSON.stringify({ item: 'T1', resposta: 'JA_FEITA' })}\n`);
+      return { codigo: 0, stderr: '', log: '' };
+    };
+    const r = await rodarEnxame(plano(cwd, { proposito: 'livre' }), { lancar, relogio: c.relogio, dormir: c.dormir });
+    const txt = r.linhas.join('\n');
+    assert.equal(r.codigo, 0, txt);
+    assert.equal(chamadas, 2, 'nenhuma retomada');
+    assert.match(txt, /2 fatias, 2 ok, 0 retomadas, 0 falhas/);
+    assert.match(txt, /fatias sem item: 1/);
+  });
+});
+
+test('livre (T872): o prompt do preset manda gravar arquivo vazio sem item e limita a checagem da citação a evidencia', () => {
+  const { prompt } = carregarPreset('livre').valor;
+  assert.match(prompt, /grave o arquivo vazio/);
+  assert.match(prompt, /citação arquivo:linha em evidencia/);
 });
 
 test('livre (T872): a consolidação pede o placar por resposta sem reinterpretar a pergunta', async () => {
