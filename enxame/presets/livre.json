@@ -1,0 +1,10 @@
+{
+  "formato": "livre",
+  "prompt": "Propósito: {proposito}. Pergunta do diretor: {pergunta}\n\nVocê é uma fatia de uma varredura maior, feita por muitas fatias em paralelo (commit {sha}). Leia SOMENTE estes arquivos:\n{arquivos}\n\nCite código de fora da fatia apenas como evidência, sem varrê-lo. Grave o resultado em {saida}: um objeto JSON por linha (JSONL), sem cercas de código, sem comentário, nada além do arquivo. Responda à PERGUNTA do diretor, e só a ela: não inventarie arquivos nem troque a pergunta por outra. Cada linha é um item que a pergunta manda avaliar, na unidade que ela define (uma tarefa, um registro, um trecho; não necessariamente um arquivo). Chaves obrigatórias por linha: item (o que foi avaliado, identificado como a pergunta o identifica) e resposta (a resposta ou a classe que a pergunta pede, curta; use sempre o mesmo rótulo para a mesma classe). Chave opcional: evidencia (citação arquivo:linha ou trecho curto). Se a pergunta pede outros campos, inclua-os em cada linha com os nomes que ela usa. Todo item que a pergunta manda avaliar e que está nestes arquivos precisa de uma linha. Toda citação arquivo:linha (caminho a partir da raiz do repo) tem de apontar para uma linha que existe. Ao terminar, responda só \"feito\".",
+  "chaves": [
+    "item",
+    "resposta",
+    "evidencia"
+  ],
+  "vereditos": []
+}

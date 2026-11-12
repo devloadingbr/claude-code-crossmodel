@@ -390,7 +390,7 @@ test('um lançador que lança vira falha da fatia, não queda do enxame', async 
 });
 
 test('presets embarcados carregam; sessão e limite de taxa são lidos do log', () => {
-  for (const n of ['mapa', 'confronto', 'achados', 'inventario', 'critica-teste']) {
+  for (const n of ['mapa', 'confronto', 'achados', 'inventario', 'critica-teste', 'livre']) {
     const p = carregarPreset(n);
     assert.equal(p.ok, true, `${n}: ${p.erro}`);
   }
@@ -489,4 +489,62 @@ test('placar conta "🟡 risco" sob a marca 🟡 do preset', () => {
   const linhas = [{ arquivo: 'a', severidade: '🟡 risco' }, { arquivo: 'b', severidade: '🟡' }, { arquivo: 'c', severidade: 'limpo' }];
   const r = resumo({ id: 'ex-a', fatias: [], linhas, preset: { chaves: ['severidade'], vereditos: ['🔴', '🟡', 'limpo'] } });
   assert.ok(r.join('\n').includes('🟡 2'), r.join('\n'));
+});
+
+test('livre (T872): linha com item e resposta passa sem arquivo; sem item ou sem resposta reprova', () => {
+  const p = carregarPreset('livre');
+  assert.equal(p.ok, true, p.erro);
+  const boa = { item: 'T12', resposta: 'JA_FEITA', evidencia: 'docs/x.md:3', extra: 'campo livre' };
+  const ok = validarFatia([JSON.stringify(boa), JSON.stringify({ item: 'T13', resposta: 'OBSOLETA' })], ['.work/tarefas.md'], p.valor, lerDe({ 'docs/x.md': 'a\nb\nc\n' }));
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.linhas[0].extra, 'campo livre');
+  for (const ruim of [{ resposta: 'JA_FEITA' }, { item: 'T12' }, { item: 'T12', resposta: '' }, { item: '  ', resposta: 'X' }]) {
+    const r = validarFatia([JSON.stringify(ruim)], ['.work/tarefas.md'], p.valor, lerDe({}));
+    assert.equal(r.ok, false, JSON.stringify(ruim));
+    assert.match(r.motivos.join(' '), /sem a\(s\) chave\(s\): (item|resposta)/);
+  }
+  // arquivo vazio não é resposta; citação inexistente em evidencia reprova, mas texto de item/resposta não é checado
+  assert.equal(validarFatia([], ['.work/tarefas.md'], p.valor, lerDe({})).ok, false);
+  assert.equal(validarFatia([JSON.stringify({ item: 'T1', resposta: 'X', evidencia: 'docs/fantasma.md:9' })], [], p.valor, lerDe({})).ok, false);
+  assert.equal(validarFatia([JSON.stringify({ item: 'src/z.ts:99', resposta: 'ver src/z.ts:99' })], [], p.valor, lerDe({})).ok, true);
+});
+
+test('livre (T872): o junto não funde itens que só repartem um campo extra, e o placar conta por resposta', () => {
+  const p = carregarPreset('livre').valor;
+  const linhas = juntar([[
+    { item: 'T1', resposta: 'JA_FEITA', veredito: 'x' },
+    { item: 'T2', resposta: 'JA_FEITA', veredito: 'x' },
+  ], [
+    { item: 'T3', resposta: 'OBSOLETA' },
+    { item: 'T4', resposta: 'JA_FEITA' },
+    { item: 'T1', resposta: 'JA_FEITA', veredito: 'x' },
+  ]]);
+  assert.equal(linhas.length, 4);
+  const saida = resumo({ id: 'ex-a', fatias: [], linhas, preset: p, juntado: '/j.jsonl', relatorio: null, consolidacao: 'x' }).join('\n');
+  assert.match(saida, /placar \(resposta\): JA_FEITA 3 · OBSOLETA 1/);
+});
+
+test('livre (T872): a consolidação pede o placar por resposta sem reinterpretar a pergunta', async () => {
+  await comRepo(2, async (cwd) => {
+    const c = relogioFalso();
+    const prompts = [];
+    const lancar = async (job) => {
+      prompts.push(job.prompt);
+      if (job.prompt.includes('Você consolida')) {
+        writeFileSync(path.join(cwd, '.work', 'enxame', 'ex-abc', 'relatorio.md'), '# r\n');
+        return { codigo: 0, stderr: '', log: '' };
+      }
+      const { saida } = lerPrompt(job.prompt);
+      writeFileSync(path.join(cwd, saida), `${JSON.stringify({ item: 'T1', resposta: 'JA_FEITA' })}\n`);
+      return { codigo: 0, stderr: '', log: '' };
+    };
+    const r = await rodarEnxame(plano(cwd, { proposito: 'livre', consolidar: true }), { lancar, relogio: c.relogio, dormir: c.dormir });
+    assert.equal(r.codigo, 0, r.linhas.join('\n'));
+    assert.match(r.linhas.join('\n'), /placar \(resposta\): JA_FEITA 1/);
+    const cons = prompts.find((x) => x.includes('Você consolida'));
+    assert.match(cons, /placar por resposta/);
+    assert.match(cons, /Não reinterprete a pergunta/);
+    // a fatia que veio sem o campo ainda pede item e resposta no prompt
+    assert.match(prompts[0], /item .*resposta/);
+  });
 });
