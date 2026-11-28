@@ -2,8 +2,11 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import os from 'node:os';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import {
+  agyConfine,
+  AGY_WRAPPER,
   BUILTIN_MODELS,
   BUILTIN_PROVIDERS,
   CONFIG_NAMES,
@@ -166,6 +169,60 @@ describe('codex args', () => {
     assert.ok(dash !== -1, 'options must sit between resume and the session id');
     assert.ok(dash < sid);
     assert.ok(!args.includes('--sandbox'));
+  });
+});
+
+describe('agy confinement', () => {
+  const env = { HOME: '/home/u', PATH: '/bin', SSH_AUTH_SOCK: '/run/user/1/agent', TOKEN: 'x' };
+  const all = () => false; // nothing exists: no state overlay, no realpath
+  const confine = (cwd, exists = all) => agyConfine({ write: false, cwd }, '/home/u', env, exists);
+
+  it('wraps a read-only run: private /tmp and /run, own processes, short env, home hidden, tree read-only and bound last', () => {
+    const [bin, f] = confine('/home/u/projetos/repo');
+    const j = f.slice(4).join(' ');
+    assert.equal(bin, 'bash');
+    assert.equal(Number(f[3]), f.length - 4);
+    for (const part of ['--unshare-pid', '--ro-bind / /', '--tmpfs /tmp', '--tmpfs /run', '--tmpfs /home/u ', '--ro-bind /home/u/projetos/repo /home/u/projetos/repo', '--clearenv', '--setenv HOME /home/u']) {
+      assert.ok(j.includes(part), part);
+    }
+    assert.ok(!j.includes('SSH_AUTH_SOCK') && !j.includes('TOKEN') && !j.includes('--bind '), j);
+    assert.ok(j.indexOf('--tmpfs /home/u ') < j.indexOf('--ro-bind /home/u/projetos/repo'), 'the tree is bound after the tmpfs that would hide it');
+  });
+  it('hands bwrap a bus filtered to the keyring, after the flags, and then the program', () => {
+    // fakes in front of PATH: the proxy only creates the socket path, bwrap only prints what it got
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-wrap-'));
+    writeFileSync(path.join(dir, 'xdg-dbus-proxy'), '#!/bin/sh\necho "$@" > "$XDG_RUNTIME_DIR/proxy.args"\n: > "$2"\n');
+    writeFileSync(path.join(dir, 'bwrap'), '#!/bin/sh\nprintf "%s\\n" "$@"\n');
+    for (const n of ['xdg-dbus-proxy', 'bwrap']) chmodSync(path.join(dir, n), 0o755);
+    const env = { PATH: `${dir}:${process.env.PATH}`, XDG_RUNTIME_DIR: dir, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/real' };
+    const r = spawnSync('bash', ['-c', AGY_WRAPPER, 'x', '2', '--clearenv', '--flag', 'prog', 'a b'], { env, encoding: 'utf8' });
+    const got = r.stdout.trim().split('\n');
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(got.slice(0, 2), ['--clearenv', '--flag']);
+    assert.deepEqual(got.slice(-3), ['--', 'prog', 'a b']);
+    assert.ok(got.indexOf('/run/crossmodel-bus') > got.indexOf('--flag'));
+    const proxyArgs = readFileSync(path.join(dir, 'proxy.args'), 'utf8');
+    assert.ok(proxyArgs.includes('--filter ') && proxyArgs.includes('Secret.Item.GetSecret'));
+    assert.ok(!/--talk|--own|Delete|SetSecret|CreateItem|CreateCollection|\.Lock|Properties\.Set|\.\*/.test(proxyArgs), proxyArgs);
+    assert.equal(readdirSync(dir).filter((n) => n.startsWith('crossmodel-bus.')).length, 0, 'the socket folder is removed');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  it('gives agy its state as a throwaway overlay, never writable on disk', () => {
+    const j = confine(undefined, (p) => p === '/home/u/.gemini')[1].join(' ');
+    assert.ok(j.includes('--overlay-src /home/u/.gemini --tmp-overlay /home/u/.gemini'));
+    assert.ok(!j.includes('.antigravity') && !j.includes('--chdir'));
+  });
+  it('reads only project folders: home, dot folders, /tmp, /run and the rest are refused', () => {
+    for (const cwd of ['/', '/home', '/home/u', '/home/u/.claude', '/home/u/.claude/projects', '/home/u/.ssh', '/home/u/.local/share', '/home/u/snap', '/home/u/..oculta', '/home/u/projetosx', '/tmp', '/tmp/work', '/var/tmp', '/run/user/1000', '/proc/1', '/srv/x']) {
+      assert.match(confine(cwd).error ?? '', /project folders/, cwd);
+    }
+    for (const cwd of ['/home/u/projetos', '/home/u/projetos/a/b', '/home/u/.claude/casa-mods']) assert.equal(confine(cwd).error, undefined, cwd);
+  });
+  it('refuses to resume without --write: nothing of the conversation would be kept', () => {
+    assert.match(agyConfine({ write: false, cwd: '/home/u/projetos/repo', resume: 'last' }, '/home/u', env, all).error, /resume/);
+  });
+  it('a write run is not wrapped', () => {
+    assert.equal(agyConfine({ write: true, cwd: '/home/u/projetos/repo' }, '/home/u', env, all), null);
   });
 });
 
