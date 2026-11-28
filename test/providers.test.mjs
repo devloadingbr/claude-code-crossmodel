@@ -193,7 +193,8 @@ describe('agy confinement', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-wrap-'));
     writeFileSync(path.join(dir, 'xdg-dbus-proxy'), '#!/bin/sh\necho "$@" > "$XDG_RUNTIME_DIR/proxy.args"\n: > "$2"\n');
     writeFileSync(path.join(dir, 'bwrap'), '#!/bin/sh\nprintf "%s\\n" "$@"\n');
-    for (const n of ['xdg-dbus-proxy', 'bwrap']) chmodSync(path.join(dir, n), 0o755);
+    writeFileSync(path.join(dir, 'gdbus'), `#!/bin/sh\necho "([objectpath '/org/freedesktop/secrets/collection/login/9'],)"\n`);
+    for (const n of ['xdg-dbus-proxy', 'bwrap', 'gdbus']) chmodSync(path.join(dir, n), 0o755);
     const env = { PATH: `${dir}:${process.env.PATH}`, XDG_RUNTIME_DIR: dir, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/real' };
     const r = spawnSync('bash', ['-c', AGY_WRAPPER, 'x', '2', '--clearenv', '--flag', 'prog', 'a b'], { env, encoding: 'utf8' });
     const got = r.stdout.trim().split('\n');
@@ -201,9 +202,19 @@ describe('agy confinement', () => {
     assert.deepEqual(got.slice(0, 2), ['--clearenv', '--flag']);
     assert.deepEqual(got.slice(-3), ['--', 'prog', 'a b']);
     assert.ok(got.indexOf('/run/crossmodel-bus') > got.indexOf('--flag'));
-    const proxyArgs = readFileSync(path.join(dir, 'proxy.args'), 'utf8');
-    assert.ok(proxyArgs.includes('--filter ') && proxyArgs.includes('Secret.Item.GetSecret'));
-    assert.ok(!/--talk|--own|Delete|SetSecret|CreateItem|CreateCollection|\.Lock|Properties\.Set|\.\*/.test(proxyArgs), proxyArgs);
+    const proxyArgs = readFileSync(path.join(dir, 'proxy.args'), 'utf8').trim().split(' ');
+    const calls = proxyArgs.filter((x) => x.startsWith('--call='));
+    assert.ok(proxyArgs.includes('--filter'));
+    // one secret and only one: the login item the keyring returned for agy
+    assert.deepEqual(calls.filter((c) => c.includes('GetSecret')), ['--call=org.freedesktop.secrets=org.freedesktop.Secret.Item.GetSecret@/org/freedesktop/secrets/collection/login/9']);
+    assert.ok(calls.every((c) => c.includes('@/org/freedesktop/secrets')), 'every call is tied to a path');
+    assert.ok(!/--talk|--own|--see|GetAll|Delete|SetSecret|CreateItem|CreateCollection|\.Lock|Properties\.Set|Service\.SearchItems/.test(proxyArgs.join(' ')), proxyArgs.join(' '));
+    // no login in the keyring: nothing runs
+    writeFileSync(path.join(dir, 'gdbus'), '#!/bin/sh\necho "(@ao [],)"\n');
+    const none = spawnSync('bash', ['-c', AGY_WRAPPER, 'x', '1', '--clearenv', 'prog'], { env, encoding: 'utf8' });
+    assert.equal(none.status, 70);
+    assert.equal(none.stdout, '');
+    assert.match(none.stderr, /no Antigravity login/);
     assert.equal(readdirSync(dir).filter((n) => n.startsWith('crossmodel-bus.')).length, 0, 'the socket folder is removed');
     rmSync(dir, { recursive: true, force: true });
   });
