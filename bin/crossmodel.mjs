@@ -33,6 +33,15 @@ import { touchedSince, treeSignature } from '../lib/git.mjs';
 
 const argv = process.argv.slice(2);
 
+// Session communication is not a model call and never enters provider routing.
+if (argv[0] === 'mesa') {
+  const { runMesa } = await import('../lib/mesa-cli.mjs');
+  const status = await runMesa(argv.slice(1));
+  // A mailbox dump can exceed the pipe buffer: flush both streams before exit.
+  await Promise.all([process.stdout, process.stderr].map((stream) => new Promise((resolve) => stream.write('', resolve))));
+  process.exit(status);
+}
+
 // Every flag this build understands. Kept as data so an unrecognised `--something` can be
 // REFUSED rather than skipped — see the check further down. Adding a flag means adding it
 // here, which is the point: a flag the parser does not know about is a flag that silently
@@ -392,6 +401,7 @@ if (has('help') || (!argv.length)) {
   crossmodel mode on|off|status
   crossmodel role status
   crossmodel enxame <plano.json>   # wide sweep: many small parallel runs, one summary
+  crossmodel mesa --help          # Norna: communicate with an existing Claude/Codex session
   crossmodel teach [--host cursor|claude] [--file CLAUDE.md] [--dry-run]
   crossmodel install --host cursor [--dry-run] [--no-enforce]
 
@@ -553,7 +563,7 @@ if (has('list')) {
 // `crossmodel moed status` would have sent "moed status" to a model and billed a real
 // call for a typo. Reported from the field: `crossmodel teach` on an older build answered
 // "--model is required", which explains nothing.
-const SUBCOMMANDS = ['mode', 'usage', 'teach', 'install', 'role', 'enxame'];
+const SUBCOMMANDS = ['mode', 'usage', 'teach', 'install', 'role', 'enxame', 'mesa'];
 const first = argv[0];
 if (first && !first.startsWith('--') && !flag('model') && /^[a-z][a-z-]*$/.test(first)) {
   console.error(`crossmodel: "${first}" is not a subcommand of this build (${VERSION}).`);

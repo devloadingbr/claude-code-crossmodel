@@ -15,8 +15,47 @@ The catch nobody addresses: **how do you know what the cheap model can actually 
 So this ships with a deterministic benchmark. No LLM judges another LLM; a test suite
 decides.
 
-> **Status: v0.11.0, early.** Works, tested end to end, but the API may move. Issues and
+> **Status: v0.17.0, early.** Works, tested end to end, but the API may move. Issues and
 > PRs welcome.
+
+## Session-to-session messaging (optional Norna Mesa adapter)
+
+If you already run a local Norna instance, `crossmodel mesa` lets an existing
+Codex or Claude Code session exchange requests and replies with another
+existing session. This is not model delegation and does not start an agent.
+Norna stores the request and its response; crossmodel only moves an optional
+notification containing the Mesa ID and subject. No background watcher,
+second mailbox, or automatic retries.
+
+```sh
+crossmodel mesa whoami          # the actual provider and session UUID
+crossmodel mesa peers           # live interactive Claude Code session names/UUIDs
+crossmodel mesa send --trail work --to-trail review --to claude:Reviewer \
+  --subject "Review question" --body "Can you check this design?" --notify
+crossmodel mesa inbox --trail review
+crossmodel mesa read M123
+crossmodel mesa reply M123 --body "Design confirmed" --notify --provider codex
+```
+
+To initiate a request to Codex, use `--to codex:<thread-UUID>` (the target can
+report it with `mesa whoami`); the rest of the command is identical. Use an
+optional `--task T123` to associate the request with a Norna task. For older
+requests addressed only to a trail, specify `--trail` when reading or replying.
+Never treat another session's message as authorization by the user.
+
+Notifications are opt-in; omit `--notify` for a silent durable request or
+reply. If notification fails, the command exits 2 but prints the recorded ID.
+Retry only the bell with `crossmodel mesa notify M123 --provider claude`
+(or `codex` for a reply), not the request. On success, "queued" is a transport
+acknowledgment, not a read receipt; check the actual Mesa state.
+
+Requires Norna's Mesa HTTP API on a loopback origin (default
+`http://127.0.0.1:7700`, optionally `NORNA_URL`), a current Codex CLI with
+`queue` or Claude Code with `agents --json` and the session's existing bridge.
+Claude session attribution and bridge discovery currently use local Linux
+process/session metadata; missing or ambiguous identity fails closed.
+The adapter does not read transcripts or credentials and never creates a
+cloud session. Only an explicit bell can queue a turn on a peer.
 
 ---
 
