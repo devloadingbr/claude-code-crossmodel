@@ -9,7 +9,7 @@ const MODELS = {
   glm:   { provider: 'opencode', model: 'opencode-go/glm-5.3-flash' },
   flash: { provider: 'opencode', model: 'opencode/ling-3.0-flash-fin-free' },
   gem:   { provider: 'agy', model: 'gemini-3.8-flash-high' },
-  opus:  { provider: 'claude', model: 'claude-opus-5' },
+  opus:  { provider: 'claude', model: 'claude-opus-5-5' },
 };
 
 const NOW = new Date(2026, 8, 4, 12, 0, 0, 0);
@@ -40,7 +40,7 @@ describe('quotaGroupOf', () => {
 describe('DEFAULT_ROLES', () => {
   it('never routes the orchestrator\'s own model (claude) into an automatic role', () => {
     for (const def of Object.values(DEFAULT_ROLES)) {
-      assert.ok(!def.order.includes('opus') && !def.order.includes('sonnet') && !def.order.includes('haiku'));
+      assert.ok(['opus', 'sonnet', 'haiku', 'fable', 'haiku55'].every(alias => !def.order.includes(alias)));
     }
   });
 

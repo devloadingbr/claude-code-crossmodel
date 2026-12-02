@@ -419,7 +419,7 @@ Role-based routing — "who does what" instead of naming a model each time:
   to route around; it does not chain through the rest of the order within one
   invocation — re-running is a deliberate step, not an automatic retry, specifically so a
   failed --write run never gets silently retried on top of a partially-edited tree.
-  claude (opus/sonnet/haiku) is never a default candidate in any role — it shares this
+  claude (opus/sonnet/haiku/fable) is never a default candidate in any role — it shares this
   session's own quota, so routing to it defeats the point.
 
 Teach — put a short primer in a project's CLAUDE.md (or AGENTS.md with --host cursor):

@@ -15,7 +15,7 @@ The catch nobody addresses: **how do you know what the cheap model can actually 
 So this ships with a deterministic benchmark. No LLM judges another LLM; a test suite
 decides.
 
-> **Status: v0.17.0, early.** Works, tested end to end, but the API may move. Issues and
+> **Status: v0.17.1, early.** Works, tested end to end, but the API may move. Issues and
 > PRs welcome.
 
 ## Session-to-session messaging (optional Norna Mesa adapter)
@@ -138,7 +138,9 @@ crossmodel --model luna --cwd <dir> "<self-contained question>"
 crossmodel --model luna --cwd <dir> --write --worktree /tmp/wt-<slice> "<spec>. Run the tests. Do not commit."
 ```
 
-House setup: Grok 4.6 directs, luna does everything else. Anthropic (`sonnet` / `opus` / `haiku`) only when the user names Claude this turn. Same contract: they write and prove; you review and commit.
+House setup: Grok 4.6 directs, luna does everything else. Anthropic (`sonnet` / `opus` / `haiku` / `fable`) only when the user names Claude this turn. Same contract: they write and prove; you review and commit.
+
+Current Anthropic CLI aliases: `opus` / `sonnet` / `haiku` use their 5.5 models; `fable` uses Fable 5.2. The separate `haiku55` alias uses the same Haiku 5.5 model via the API-key pool (read-only, billed separately). Explicit model calls do not enable automatic routing.
 
 Project primer (opt-in, versioned — ask before running):
 
@@ -306,7 +308,7 @@ same empty pool twice. Failure is also *classified*, not just counted (design in
 external review by gpt-6-astra, 2026-09-04): an unambiguous quota/rate-limit message
 opens the group on ONE occurrence; an auth/config error never opens it at all (that means
 "fix your login", not "route around this"); anything else counts toward a rolling
-ambiguous-failure window before tripping. `claude` (opus/sonnet/haiku) is never a default
+ambiguous-failure window before tripping. `claude` (opus/sonnet/haiku/fable) is never a default
 candidate in any role — it shares this session's own quota.
 
 Scope, stated plainly: a quota failure is recorded for the **next** `--role` call to route

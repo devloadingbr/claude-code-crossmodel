@@ -240,6 +240,23 @@ describe('agy confinement', () => {
 describe('claude args', () => {
   const claude = BUILTIN_PROVIDERS.claude;
 
+  it('lists only the current Anthropic models, preserving the distinct paid Haiku alias', () => {
+    const anthropic = Object.fromEntries(Object.entries(BUILTIN_MODELS)
+      .filter(([, def]) => def.provider === 'claude' || def.provider === 'claude-api'));
+    assert.deepEqual(anthropic, {
+      opus: { provider: 'claude', model: 'claude-opus-5-5' },
+      sonnet: { provider: 'claude', model: 'claude-sonnet-5-5' },
+      haiku: { provider: 'claude', model: 'claude-haiku-5-5' },
+      fable: { provider: 'claude', model: 'claude-fable-5-2' },
+      haiku55: { provider: 'claude-api', model: 'claude-haiku-5-5' },
+    });
+    for (const alias of ['opus', 'sonnet', 'haiku', 'fable']) {
+      const model = anthropic[alias].model;
+      const args = claude.args({ ...CTX, cwd: undefined, write: false, prompt: 'PROMPT', model });
+      assert.equal(args[args.indexOf('--model') + 1], model);
+    }
+  });
+
   it('bench path (no cwd, no write) disables tools so the battery scores the model', () => {
     const args = claude.args({ ...CTX, cwd: undefined, write: false, prompt: 'PROMPT' });
     const i = args.indexOf('--tools');
