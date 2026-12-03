@@ -257,6 +257,21 @@ describe('claude args', () => {
     }
   });
 
+  it('forwards the selected Claude effort without changing model, permissions, or default', () => {
+    assert.equal(capabilityError('haiku', { effort: 'xhigh' }), null);
+    assert.equal(capabilityError('sonnet', { effort: 'high' }), null);
+    assertRefusal(capabilityError('haiku', { effort: 'minimal' }), /effort|rejects/);
+    for (const cwd of [undefined, '/tmp/work']) {
+      const base = claude.args({ ...CTX, cwd, model: 'claude-haiku-5-5', effort: undefined });
+      const withEffort = claude.args({ ...CTX, cwd, model: 'claude-haiku-5-5', effort: 'xhigh' });
+      const i = withEffort.indexOf('--effort');
+      assert.equal(withEffort[i + 1], 'xhigh');
+      assert.deepEqual(withEffort.toSpliced(i, 2), base);
+      assert.ok(!base.includes('--effort'));
+      if (!cwd) assert.ok(i < withEffort.indexOf('--tools'));
+    }
+  });
+
   it('bench path (no cwd, no write) disables tools so the battery scores the model', () => {
     const args = claude.args({ ...CTX, cwd: undefined, write: false, prompt: 'PROMPT' });
     const i = args.indexOf('--tools');
