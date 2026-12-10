@@ -34,8 +34,14 @@ function configFor(home, roots = [root], maxTokens) {
 const key = 'sk-ant-api03-' + randomBytes(24).toString('hex');
 const keyFile = path.join(dir, 'fake.key');
 const opts = { model: 'claude-haiku-5-5', prompt: 'test', cwd: root, apiKey: key, timeoutMs: 5000, allowedRoots: [root] };
+const modelInfo = { max_tokens: 128000 };
+const isModelLookup = url => new URL(url, 'http://localhost').pathname === '/v1/models/' + opts.model;
+const modelResponse = () => new Response(JSON.stringify(modelInfo), { headers: { 'content-type': 'application/json' } });
 async function server(handler, fn) {
-  const s = createServer(async (req, res) => { let body = ''; for await (const c of req) body += c; handler(JSON.parse(body), res, req); });
+  const s = createServer(async (req, res) => {
+    if (isModelLookup(req.url)) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(modelInfo)); return; }
+    let body = ''; for await (const c of req) body += c; handler(JSON.parse(body), res, req);
+  });
   await new Promise((r) => s.listen(0, '127.0.0.1', r));
   try { await fn(`http://127.0.0.1:${s.address().port}`); } finally { await new Promise((r) => s.close(r)); }
 }
@@ -61,7 +67,7 @@ function reply(res, content, stop_reason = 'end_turn', usage) {
 function replyStream(res, text) { reply(res, [{ type: 'text', text }]); }
 
 function fakeClient(...responses) {
-  const requests = [], counts = [];
+  const requests = [], counts = [], lookups = [];
   const request = (method, body, { signal }) => {
     requests.push({ method, body: structuredClone(body), signal });
     assert.ok(responses.length, 'unexpected SDK request');
@@ -69,7 +75,7 @@ function fakeClient(...responses) {
     if (response instanceof Error) throw response;
     return response;
   };
-  return { requests, counts, client: { messages: {
+  return { requests, counts, lookups, client: { models: { retrieve: async (model, _params, { signal }) => { lookups.push({ model, signal }); return modelInfo; } }, messages: {
     countTokens: async (body, { signal }) => { counts.push({ body: structuredClone(body), signal }); return { input_tokens: 100 }; },
     stream: (body, options) => {
       const response = request('stream', body, options);
@@ -86,8 +92,9 @@ test('thinking-only max_tokens after a tool turn retries the same turn and retur
   writeFileSync(path.join(root, 'regression.txt'), 'synthetic committed text');
   execFileSync('git', ['-C', root, 'add', '--', 'regression.txt']); fixtureHead(root);
   const content = [thinking, redactedThinking, ...call('read_file', { path: 'regression.txt' })];
-  const { client, requests } = fakeClient(message(content, 'tool_use'), message([thinking], 'max_tokens'), answer);
-  const r = await runAnthropic({ ...opts, client, effort: 'high', maxTurns: 2 });
+  const { client, requests, lookups } = fakeClient(message(content, 'tool_use'), message([thinking], 'max_tokens'), answer);
+  const r = await runAnthropic({ ...opts, client, effort: 'high', maxTokens: 32000, maxTurns: 2 });
+  assert.deepEqual(lookups, [{ model: opts.model, signal: requests[0].signal }]);
   assert.equal(r.text, 'OK', r.error);
   assert.deepEqual(r.usage, tokenUsage(36, 9));
   assert.deepEqual(requests.map(r => [r.method, r.body.max_tokens]), [['stream', 32000], ['stream', 32000], ['stream', 64000]]);
@@ -98,40 +105,50 @@ test('thinking-only max_tokens after a tool turn retries the same turn and retur
   assert.equal(requests[0].signal, requests[2].signal);
 });
 
-test('effort and override select token ceiling and SDK transport', async () => {
-  for (const [effort, maxTokens, expected, method] of [
-    [undefined, undefined, 8192, 'stream'], ['low', undefined, 8192, 'stream'],
-    ['medium', undefined, 16384, 'stream'], ['high', undefined, 32000, 'stream'],
-    ['xhigh', undefined, 64000, 'stream'], ['max', undefined, 64000, 'stream'],
-    ['high', 4000, 4000, 'stream'], ['low', 16385, 16385, 'stream'],
+test('each turn starts at the model output ceiling, independent of effort', async () => {
+  for (const [effort, maxTokens, expected] of [
+    ...[undefined, 'low', 'medium', 'high', 'xhigh', 'max'].map(effort => [effort, undefined, 96000]),
+    ['high', 1, 1], ['high', 4000, 4000], ['low', 90000, 90000], ['high', 96000, 96000],
   ]) {
-    const { client, requests } = fakeClient(answer);
+    const { client, requests, lookups } = fakeClient(message([thinking], 'pause_turn'), answer);
+    const retrieve = client.models.retrieve;
+    client.models.retrieve = async (...args) => { await retrieve(...args); return { max_tokens: 96000 }; };
     const r = await runAnthropic({ ...opts, client, effort, maxTokens });
     assert.equal(r.text, 'OK', r.error);
-    assert.equal(requests[0].method, method);
-    assert.equal(requests[0].body.max_tokens, expected);
+    assert.deepEqual(lookups, [{ model: opts.model, signal: requests[0].signal }]);
+    assert.deepEqual(requests.map(r => [r.method, r.body.max_tokens]), [['stream', expected], ['stream', expected]]);
     assert.deepEqual(requests[0].body.output_config, effort ? { effort } : undefined);
   }
-  for (const maxTokens of [0, -1, 1.5, 64001, '32000', null]) {
+});
+
+test('maxTokens must be an integer within the retrieved model ceiling', async () => {
+  for (const maxTokens of [0, -1, 1.5, 96001, '32000', null]) {
     const { client, requests } = fakeClient();
+    client.models.retrieve = async () => ({ max_tokens: 96000 });
     const r = await runAnthropic({ ...opts, client, maxTokens });
-    assert.match(r.error, /maxTokens must be an integer/);
+    assert.match(r.error, /maxTokens must be an integer between 1 and 96000/);
     assert.equal(requests.length, 0);
   }
 });
 
-test('effort table ignores inherited Object prototype keys', async () => {
-  for (const effort of ['constructor', 'toString', '__proto__']) {
+test('failed or invalid model lookup falls back to 128000 with a warning', async () => {
+  for (const info of [Error('synthetic lookup failure'), {}, { max_tokens: null }, { max_tokens: 0 }, { max_tokens: 1.5 }, { max_tokens: '128000' }]) {
     const { client, requests } = fakeClient(answer);
-    const r = await runAnthropic({ ...opts, client, effort });
-    assert.equal(r.ok, true, r.error);
-    assert.equal(requests[0].body.max_tokens, 8192);
+    client.models.retrieve = async () => { if (info instanceof Error) throw info; return info; };
+    const events = [];
+    const r = await runAnthropic({ ...opts, client, onEvent: e => events.push(e) });
+    assert.equal(r.text, 'OK', r.error);
+    assert.equal(requests[0].body.max_tokens, 128000);
+    const warnings = events.filter(e => e.kind === 'warning');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0].text, /fallback max_tokens 128000/);
+    assert.ok(warnings[0].text.includes(info instanceof Error ? info.message : 'missing or invalid model max_tokens'));
   }
 });
 
 test('max_tokens retries only once with a capped ceiling; a nonempty text is returned', async () => {
   const exhausted = message([thinking], 'max_tokens');
-  for (const [maxTokens, retryLimit] of [[8192, 16384], [16384, 32768], [40000, 64000], [64000, 64000]]) {
+  for (const [maxTokens, retryLimit] of [[8192, 16384], [16384, 32768], [90000, 128000]]) {
     const { client, requests } = fakeClient(exhausted, exhausted);
     const r = await runAnthropic({ ...opts, client, maxTokens });
     assert.equal(r.ok, false);
@@ -147,17 +164,15 @@ test('max_tokens retries only once with a capped ceiling; a nonempty text is ret
   assert.equal(requests.length, 1);
 });
 
-test('high effort thinking exhaustion accounts for both attempts without changing context or ceiling', async () => {
-  const { client, requests } = fakeClient(
-    message([thinking], 'max_tokens', { input_tokens: 12, output_tokens: 32000 }),
-    message([thinking], 'max_tokens', { input_tokens: 12, output_tokens: 64000 }),
-  );
-  const r = await runAnthropic({ ...opts, client, effort: 'high' });
-  assert.match(r.error, /max_tokens esgotado no pensamento \(teto 64000\)/);
-  assert.deepEqual(r.usage, tokenUsage(24, 96000));
-  assert.deepEqual(requests.map(r => r.body.max_tokens), [32000, 64000]);
-  assert.deepEqual(requests.map(r => [r.body.model, r.body.output_config]), Array(2).fill([opts.model, { effort: 'high' }]));
-  assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
+test('without a budget, max_tokens exhaustion at the model ceiling does not retry', async () => {
+  for (const maxTokens of [undefined, 128000]) {
+    const { client, requests } = fakeClient(message([thinking], 'max_tokens', { input_tokens: 12, output_tokens: 128000 }));
+    const r = await runAnthropic({ ...opts, client, effort: 'high', maxTokens });
+    assert.match(r.error, /max_tokens esgotado no pensamento \(teto 128000\)/);
+    assert.deepEqual(r.usage, tokenUsage(12, 128000));
+    assert.deepEqual(requests.map(r => r.body.max_tokens), [128000]);
+    assert.deepEqual(requests[0].body.output_config, { effort: 'high' });
+  }
 });
 
 test('tool blocks execute only with stop_reason tool_use', async () => {
@@ -199,18 +214,18 @@ test('tool_use cut off by max_tokens never executes or enters history', async ()
   const complete = message(call('list_files', { path: '.' }), 'tool_use');
   const { client, requests } = fakeClient(truncated, complete, answer);
   const events = [];
-  const r = await runAnthropic({ ...opts, client, effort: 'medium', onEvent: e => events.push(e) });
+  const r = await runAnthropic({ ...opts, client, effort: 'medium', maxTokens: 16384, onEvent: e => events.push(e) });
   assert.equal(r.text, 'OK', r.error);
   assert.deepEqual(requests.map(r => [r.method, r.body.max_tokens]), [['stream', 16384], ['stream', 32768], ['stream', 16384]]);
   assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
   assert.deepEqual(requests[2].body.messages[1].content, complete.content);
   assert.deepEqual(events.filter(e => e.kind !== 'usage').map(e => e.text), ['tool: list_files']);
-  const exhausted = fakeClient(truncated, truncated);
+  const exhausted = fakeClient(truncated);
   const failedEvents = [];
   const failed = await runAnthropic({ ...opts, client: exhausted.client, onEvent: e => failedEvents.push(e) });
   assert.equal(failed.ok, false);
-  assert.match(failed.error, /max_tokens esgotado durante tool_use \(teto 16384\)/);
-  assert.equal(exhausted.requests.length, 2);
+  assert.match(failed.error, /max_tokens esgotado durante tool_use \(teto 128000\)/);
+  assert.equal(exhausted.requests.length, 1);
   assert.deepEqual(failedEvents.filter(e => e.kind !== 'usage'), []);
 });
 
@@ -228,7 +243,7 @@ test('error after partial consumption returns accumulated usage', async () => {
 });
 
 test('failed stream returns latest reported usage without counting snapshots twice', async () => {
-  const client = { messages: { stream() {
+  const client = { models: { retrieve: async () => modelInfo }, messages: { stream() {
     let listener;
     return {
       on(name, fn) { if (name === 'streamEvent') listener = fn; return this; },
@@ -257,7 +272,7 @@ test('usage event for every turn and retry contains only numeric usage and safe 
     message(answer.content, 'end_turn', { input_tokens: 30, output_tokens: 6 }),
   );
   const events = [];
-  const r = await runAnthropic({ ...opts, client, onEvent: e => events.push(e) });
+  const r = await runAnthropic({ ...opts, client, maxTokens: 8192, onEvent: e => events.push(e) });
   assert.equal(r.ok, true);
   assert.deepEqual(events.map(({ kind, turn, attempt, usage, cumulative, weighted_tokens }) => ({ kind, turn, attempt, usage, cumulative, weighted_tokens })), [
     { kind: 'usage', turn: 1, attempt: 1, usage: tokenUsage(10, 2), cumulative: tokenUsage(10, 2), weighted_tokens: 20 },
@@ -320,7 +335,7 @@ test('cache: fake HTTP server returns usage and movable breakpoint across turns 
   await cacheConversation(async (next, onEvent) => {
     let result;
     await server((body, res) => reply(res, ...next(body)), async baseURL => {
-      result = await runAnthropic({ ...opts, baseURL, effort: 'high', onEvent });
+      result = await runAnthropic({ ...opts, baseURL, effort: 'high', maxTokens: 32000, onEvent });
     });
     return result;
   });
@@ -328,10 +343,11 @@ test('cache: fake HTTP server returns usage and movable breakpoint across turns 
 
 test('cache: installed SDK decodes scripted SSE with no network', async () => {
   await cacheConversation(async (next, onEvent) => {
-    const client = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (_url, init) => {
+    const client = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (url, init) => {
+      if (isModelLookup(url)) return modelResponse();
       return new Response(sseEvents(...next(JSON.parse(init.body))).map(encodeSSE).join(''), { headers: { 'content-type': 'text/event-stream' } });
     } });
-    return runAnthropic({ ...opts, client, effort: 'high', onEvent });
+    return runAnthropic({ ...opts, client, effort: 'high', maxTokens: 32000, onEvent });
   });
 });
 
@@ -380,7 +396,7 @@ test('cache: negative control preserves old weighted accounting without cached t
   ];
   const { client, requests } = fakeClient(...replies);
   const events = [];
-  const r = await runAnthropic({ ...opts, client, onEvent: e => events.push(e) });
+  const r = await runAnthropic({ ...opts, client, maxTokens: 8192, onEvent: e => events.push(e) });
   assert.equal(r.ok, true, r.error);
   assert.equal(requests.length, 3);
   let old = 0;
@@ -395,6 +411,9 @@ test('cache: negative control preserves old weighted accounting without cached t
 });
 
 test('cache: explicit budget reserves write price and validates all raw input', async () => {
+  const modelCapped = fakeClient(answer);
+  assert.equal((await runAnthropic({ ...opts, client: modelCapped.client, effort: 'low', budgetTokens: 700000 })).ok, true);
+  assert.equal(modelCapped.requests[0].body.max_tokens, 128000);
   const exact = fakeClient(message(answer.content, 'end_turn', tokenUsage(0, 1024, admittedInput)));
   const r = await runAnthropic({ ...opts, client: exact.client, budgetTokens: 7812 });
   assert.equal(r.ok, true, r.error);
@@ -413,7 +432,7 @@ test('budget admission counts exact context and bounds every turn and max_tokens
     message(answer.content, 'end_turn', { input_tokens: 2000, output_tokens: 16000 }),
   );
   const events = [];
-  const r = await runAnthropic({ ...opts, client, effort: 'low', budgetTokens: 150000, onEvent: e => events.push(e) });
+  const r = await runAnthropic({ ...opts, client, effort: 'low', maxTokens: 8192, budgetTokens: 150000, onEvent: e => events.push(e) });
   assert.equal(r.ok, true, r.error);
   assert.deepEqual(requests.map(r => r.body.max_tokens), [8192, 8192, 16384]);
   assert.equal(counts.length, 3);
@@ -433,13 +452,13 @@ test('budget admission counts exact context and bounds every turn and max_tokens
   const noBudget = fakeClient(answer);
   assert.equal((await runAnthropic({ ...opts, client: noBudget.client, effort: 'high' })).ok, true);
   assert.equal(noBudget.counts.length, 0);
-  assert.equal(noBudget.requests[0].body.max_tokens, 32000);
+  assert.equal(noBudget.requests[0].body.max_tokens, 128000);
 });
 
 test('max_tokens exhaustion at admitted ceiling refuses a retry with lower or equal cap', async () => {
   for (const [budgetTokens, initialCap, retryCap, expectedCounts] of [[30000, 5461, null, 1], [80000, 8192, 6849, 2], [86712, 8192, 8192, 2]]) {
     const { client, requests, counts } = fakeClient(message([thinking], 'max_tokens', { input_tokens: 2100, output_tokens: initialCap }), answer);
-    const r = await runAnthropic({ ...opts, client, effort: 'low', budgetTokens });
+    const r = await runAnthropic({ ...opts, client, effort: 'low', maxTokens: 8192, budgetTokens });
     assert.equal(r.ok, false);
     assert.match(r.error, /orcamento_insuficiente/);
     if (retryCap !== null) assert.match(r.error, new RegExp(`teto da retentativa ${retryCap} <= teto anterior ${initialCap}`));
@@ -518,7 +537,7 @@ test('input above countTokens but within entrada_adm continues without estimativ
 test('budget debits network failure reservation before retry and readmits max_tokens retry', async () => {
   const { client, requests, counts } = fakeClient(Error('synthetic network disconnect'), message([thinking], 'max_tokens', { input_tokens: 12, output_tokens: 8192 }), message(answer.content, 'end_turn', { input_tokens: 2000, output_tokens: 16000 }));
   const events = [];
-  const r = await runAnthropic({ ...opts, client, budgetTokens: 180000, onEvent: e => events.push(e) });
+  const r = await runAnthropic({ ...opts, client, maxTokens: 8192, budgetTokens: 180000, onEvent: e => events.push(e) });
   assert.equal(r.ok, true, r.error);
   assert.deepEqual(requests.map(r => r.body.max_tokens), [8192, 8192, 16384]);
   assert.equal(counts.length, 3);
@@ -574,7 +593,8 @@ test('real SDK stream: thinking and ping activity survive idle; idle and total d
     ['active body with hard deadline', 180, 250, [[0, start], [0, thinkStart], ...Array.from({ length: 15 }, () => [50, delta])], 'timed out after 250ms'],
   ]) {
     const wire = [], parsed = [], progress = [];
-    const sdk = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (_url, init) => {
+    const sdk = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (url, init) => {
+      if (isModelLookup(url)) return modelResponse();
       assert.equal(JSON.parse(init.body).stream, true);
       return timedSSE(timeline, init.signal, wire);
     } });
@@ -613,7 +633,8 @@ test('idle off disables the SDK 300s watchdog even for the old non-streaming cei
     if (ms === 300_000) { implicitWatchdogs++; return originalTimer(fn, 20, ...args); }
     return originalTimer(fn, ms, ...args);
   };
-  globalThis.fetch = async (_url, init) => {
+  globalThis.fetch = async (url, init) => {
+    if (isModelLookup(url)) return modelResponse();
     const body = JSON.parse(init.body);
     assert.equal(body.max_tokens, expectedMaxTokens);
     assert.equal(body.stream, true);
@@ -621,7 +642,7 @@ test('idle off disables the SDK 300s watchdog even for the old non-streaming cei
     return timedSSE(events.map((e, i) => [i === 1 ? 80 : 0, e]), init.signal, wire);
   };
   try {
-    for (const [effort, ceiling] of [['low', 8192], ['high', 32000]]) {
+    for (const [effort, ceiling] of [['low', 128000], ['high', 128000]]) {
       expectedMaxTokens = ceiling;
       wire.length = 0;
       const r = await runAnthropicProduction({ ...opts, effort, idleMs: 0 });
@@ -634,7 +655,7 @@ test('idle off disables the SDK 300s watchdog even for the old non-streaming cei
 
 test('answer, usage, effort and retry', async () => {
   let n = 0; const events = [];
-  await server((body, res) => { n++; assert.equal(body.output_config.effort, 'high'); assert.equal(body.max_tokens, 32000); assert.equal(body.stream, true); if (n === 1) { res.writeHead(429, { 'retry-after': '0', 'content-type': 'application/json' }); res.end('{"error":{"message":"retry"}}'); } else replyStream(res, 'OK'); }, async (baseURL) => {
+  await server((body, res) => { n++; assert.equal(body.output_config.effort, 'high'); assert.equal(body.max_tokens, 128000); assert.equal(body.stream, true); if (n === 1) { res.writeHead(429, { 'retry-after': '0', 'content-type': 'application/json' }); res.end('{"error":{"message":"retry"}}'); } else replyStream(res, 'OK'); }, async (baseURL) => {
     const r = await runAnthropic({ ...opts, effort: 'high', baseURL, onEvent: e => events.push(e) });
     assert.equal(r.text, 'OK'); assert.equal(n, 2); assert.deepEqual(r.usage, tokenUsage(12, 3));
   });
@@ -784,7 +805,8 @@ test('all 12 tool calls in a single turn execute in order; total output budget r
   execFileSync('git', ['-C', root, 'add', '--', 'twelve.txt']); fixtureHead(root);
   const calls = Array.from({ length: 12 }, (_, i) => ({ type: 'tool_use', id: `id_${i}`, name: 'read_file', input: { path: 'twelve.txt' } }));
   const sent = [];
-  const client = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (_url, init) => {
+  const client = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (url, init) => {
+    if (isModelLookup(url)) return modelResponse();
     const body = JSON.parse(init.body);
     assert.equal(body.stream, true);
     sent.push({ body });
@@ -875,6 +897,7 @@ async function verifyCliUsageSummaries(baseDir, cwd, diagnostic = () => {}) {
     writeFileSync(fakeFetch, `globalThis.fetch = async (input, init) => {
       const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
       if (url.origin !== 'https://api.anthropic.com') throw Error('unexpected origin');
+      if (url.pathname === '/v1/models/' + ${JSON.stringify(opts.model)}) return new Response(JSON.stringify({max_tokens:128000}), {headers:{'content-type':'application/json'}});
       if (url.pathname === '/v1/messages/count_tokens' && ${usage === null}) return new Response(JSON.stringify({input_tokens:100}), {headers:{'content-type':'application/json'}});
       if (url.pathname !== '/v1/messages') throw Error('unexpected path');
       if (${usage === null}) throw new TypeError('synthetic transport disconnect');
