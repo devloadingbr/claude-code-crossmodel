@@ -449,6 +449,16 @@ crossmodel --model luna --worktree /tmp/wt-feature --write --network \
   a fresh one, with new accounting and the requested budget (or the server default).
   The resume/clear snapshots are consumed before creation; previous goal state and
   turn output are not treated as part of the new goal's result.
+  For a fresh goal on a resumed thread, each resume/clear preparation handshake
+  has a 10-second deadline for its RPC reply and goal snapshot; if either is
+  missing, the call fails before creating a goal.
+  A fresh goal on a resumed thread also requires the `ThreadGoal.createdAt` integer
+  from the Codex 0.173.0 app-server v2 protocol (creation time in Unix seconds, present
+  in goal/set, goal/get and goal/updated). It must remain unchanged through final
+  verification. Missing/invalid timestamps or an indistinguishable previous goal
+  with the same timestamp and objective are rejected rather than reported as success.
+  Only an explicitly requested `--goal-budget` must remain unchanged; otherwise
+  subsequent server budget updates are accepted.
   Like ordinary exec, neither the hard timeout nor idle watchdog is enabled by default;
   use `--timeout` or `--idle-timeout` for an unattended run that must terminate.
   `--fallback`, `--second-opinion` and `--dry-run` are refused with either goal flag:

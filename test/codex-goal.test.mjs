@@ -36,17 +36,19 @@ let goal = null;
 let started = false;
 let resumeSnapshotPending = false, clearSnapshotPending = false;
 const completedBeforeResume = mode.startsWith('resumeComplete');
-if (['resumeActive','resumeMismatch'].includes(mode) || mode.startsWith('resumeState:') || completedBeforeResume) {
+const activeBeforeResume = ['resumeActive','resumeActiveBudgetChanged'].includes(mode);
+if (activeBeforeResume || mode==='resumeMismatch' || mode.startsWith('resumeState:') || completedBeforeResume) {
   goal = {threadId,objective:mode==='resumeMismatch'?'old objective':process.env.GOAL_OBJECTIVE,
           tokenBudget:321,status:completedBeforeResume?'complete':mode.startsWith('resumeState:')?mode.split(':')[1]:'active',tokensUsed:9,createdAt:1};
   if (mode==='resumeCompleteDifferent') goal.objective='old objective';
+  if (mode==='resumeCompleteMissingCreatedAtSet') goal.tokenBudget=null;
 }
 const previousGoal = goal;
 const send = (x) => fs.writeSync(1,JSON.stringify(x)+'\n');
 const reply = (id,result) => send({id,result});
 const note = (method,params) => send({method,params:{threadId,...params}});
 function runTurns() {
-  if (started || mode === 'timeout') return;
+  if (started || mode === 'timeout' || mode === 'resumeLongRunning') return;
   started = true;
   note('turn/started',{turn:{id:'t1',status:'inProgress'}});
   note('item/completed',{turnId:'t1',item:{type:'agentMessage',text:'first answer'}});
@@ -61,8 +63,12 @@ function runTurns() {
   }
   note('item/completed',{turnId:'t2',item:{type:'agentMessage',text:'second answer'}});
   note('item/completed',{turnId:'t2',item:{type:'fileChange',status:'completed',changes:[{path:'example.txt'}]}});
-  goal={...goal,status:mode==='budgetLimited'?'budgetLimited':'complete',tokensUsed:44};
+  const changedBudget = ['newBudgetChanged','resumeBudgetChanged','resumeActiveBudgetChanged'].includes(mode);
+  goal={...goal,status:mode.startsWith('resumeTerminal:')?mode.split(':')[1]:mode==='budgetLimited'?'budgetLimited':'complete',tokensUsed:44,
+    ...(changedBudget?{tokenBudget:777}:{})};
+  if (mode==='resumeCompleteMissingCreatedAtUpdate') delete goal.createdAt;
   note('thread/goal/updated',{turnId:'t2',goal});
+  if (changedBudget) goal={...goal,tokenBudget:888};
   // The terminal notification precedes the last usage and turn completion.
   note('thread/tokenUsage/updated',{turnId:'t2',tokenUsage:{total:{inputTokens:20,outputTokens:7}}});
   note('turn/completed',{turn:{id:'t2',status:'completed'}});
@@ -89,15 +95,27 @@ readline.createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})
       };
       const earlySnapshot = mode==='resumeNoGoalEarly' || mode==='resumeCompleteEarly';
       const lateSnapshot = mode==='resumeNoGoalLate' || mode==='resumeCompleteLate';
-      if (mode!=='resumeActive') {
+      if (!activeBeforeResume) {
         note('item/completed',{turnId:'old-turn',item:{type:'agentMessage',text:'old answer'}});
         note('turn/completed',{turn:{id:'old-turn',status:'failed',error:{message:'old error'}}});
       }
       if (earlySnapshot) snapshot();
       reply(r.id,{thread:{id:threadId}});
-      if (lateSnapshot) setTimeout(snapshot,50);
+      if (mode==='resumeSnapshotMissing') {
+        // Ongoing unrelated traffic must not prolong the preparation deadline.
+        setInterval(()=>note('thread/status/changed',{status:{type:'idle'}}),100);
+      } else if (mode==='resumeSnapshotUnexpected') {
+        note('thread/goal/updated',{turnId:null,goal:{threadId,status:'active'}});
+      } else if (mode==='resumeFatalPreparation') {
+        note('error',{turnId:'resume-turn',willRetry:false,error:{message:'resume failed'}});
+        snapshot();
+      } else if (mode==='resumeUnexpectedTurn') {
+        note('turn/started',{turn:{id:'new-before-set',status:'inProgress'}});
+        note('turn/completed',{turn:{id:'new-before-set',status:'failed'}});
+        snapshot();
+      } else if (lateSnapshot) setTimeout(snapshot,50);
       else if (!earlySnapshot) snapshot();
-      if (mode==='resumeActive') runTurns();
+      if (activeBeforeResume) runTurns();
       break;
     }
     case 'thread/goal/clear':
@@ -107,7 +125,9 @@ readline.createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})
       goal=null;
       if(mode==='resumeCompleteEarly') note('thread/goal/cleared',{});
       reply(r.id,{cleared:true});
-      if(mode==='resumeCompleteLate') {
+      if(mode==='resumeCompleteClearSnapshotMissing') {
+        clearSnapshotPending = true;
+      } else if(mode==='resumeCompleteLate') {
         clearSnapshotPending = true;
         setTimeout(()=>{clearSnapshotPending=false;note('thread/goal/cleared',{});},50);
       }
@@ -118,9 +138,11 @@ readline.createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})
       if(mode==='rpcError') {send({id:r.id,error:{code:-32601,message:'goal method not found'}});return;}
       if(mode==='exit') process.exit(0);
       if(mode==='invalidJSON') {fs.writeSync(1,'not JSON\n');return;}
-      // Mutating an existing goal need not reset its accounting. A completed
-      // goal must be explicitly cleared before creating a fresh one.
+      // Adversarial fixture: a set without clear might mutate/reuse old goal
+      // accounting. The client must not depend on it implicitly resetting.
       goal={threadId,objective:r.params.objective,tokenBudget:r.params.tokenBudget??goal?.tokenBudget??null,status:'active',tokensUsed:goal?.tokensUsed??0,createdAt:goal?.createdAt??2};
+      if (mode==='resumeCompleteMissingCreatedAtSet' || mode==='newMissingCreatedAt') delete goal.createdAt;
+      if (mode==='resumeCompleteReusedCreatedAt') goal.createdAt=previousGoal.createdAt;
       if(mode==='missing') {reply(r.id,{});return;}
       if(mode==='badObjective') goal.objective='wrong';
       if(mode==='badBudget') goal.tokenBudget=999;
@@ -143,8 +165,12 @@ readline.createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})
       }
       break;
     case 'thread/goal/get':
-      reply(r.id,{goal:mode==='badFinal'&&goal?.status==='complete'?null:
-        mode==='resumeCompleteStaleFinal'&&started?previousGoal:goal});
+      if (started && ['resumeCompleteMissingCreatedAtSet','resumeCompleteMissingCreatedAtFinal'].includes(mode)) {
+        const stale = {...previousGoal};
+        delete stale.createdAt;
+        reply(r.id,{goal:stale});
+      } else reply(r.id,{goal:mode==='badFinal'&&goal?.status==='complete'?null:
+        ['resumeCompleteStaleFinal','resumeCompleteReusedCreatedAt'].includes(mode)&&started?previousGoal:goal});
       break;
     default: send({id:r.id,error:{code:-32601,message:'unexpected method '+r.method}});
   }
@@ -381,6 +407,91 @@ describe('codex goal CLI', () => {
     assert.match(r.stderr,/thread\/goal\/get did not confirm the same goal instance/);
     assert.equal(r.events.some(e=>e.event==='codex.goal.completed'),false);
   });
+
+  for (const [scenario,source] of [
+    ['resumeCompleteMissingCreatedAtSet','thread/goal/set'],
+    ['resumeCompleteMissingCreatedAtUpdate','thread/goal/updated'],
+    ['resumeCompleteMissingCreatedAtFinal','thread/goal/get'],
+    ['resumeCompleteReusedCreatedAt','thread/goal/set'],
+  ]) {
+    it('fails closed on ambiguous resumed goal identity: '+scenario, () => {
+      const r = invoke(['--model','luna','--goal','--resume','goal-thread',
+        ...(scenario==='resumeCompleteMissingCreatedAtSet'?[]:['--goal-budget','321'])],scenario);
+      assert.equal(r.status,2,r.stderr);
+      assert.match(r.stderr,new RegExp(source+'.*createdAt'));
+      assert.equal(r.events.some(e=>e.event==='codex.goal.completed'),false);
+      if (source==='thread/goal/set') assert.deepEqual(r.events,[]);
+    });
+  }
+
+  for (const scenario of ['newBudgetChanged','resumeBudgetChanged','resumeActiveBudgetChanged']) {
+    it('allows server budget changes without an explicit goal budget: '+scenario, () => {
+      const r = invoke(['--model','luna','--goal',...(scenario.startsWith('resume')?['--resume','goal-thread']:[])],scenario);
+      assert.equal(r.status,0,r.stderr);
+      assert.equal(r.events.at(-1).event,'codex.goal.completed');
+      assert.equal(r.events.at(-1).tokenBudget,888);
+      assert.equal(r.stdout,'first answer\n\nsecond answer');
+    });
+    it('still rejects server budget changes with an explicit goal budget: '+scenario, () => {
+      const r = invoke(['--model','luna','--goal','--goal-budget','321',...(scenario.startsWith('resume')?['--resume','goal-thread']:[])],scenario);
+      assert.equal(r.status,2,r.stderr);
+      assert.match(r.stderr,/did not confirm the requested thread, objective and budget/);
+      assert.equal(r.events.some(e=>e.event==='codex.goal.completed'),false);
+    });
+  }
+
+  it('preserves ordinary new-thread goal behavior when createdAt is missing', () => {
+    const r = invoke(['--model','luna','--goal'],'newMissingCreatedAt');
+    assert.equal(r.status,0,r.stderr);
+    assert.equal(r.events.at(-1).event,'codex.goal.completed');
+  });
+
+  for (const [scenario,method] of [['resumeSnapshotMissing','thread/resume'],['resumeCompleteClearSnapshotMissing','thread/goal/clear']]) {
+    it('bounds preparation without user timeout flags: '+scenario, () => {
+      const r = invoke(['--model','luna','--goal','--resume','goal-thread'],scenario);
+      assert.equal(r.status,2,r.stderr);
+      assert.match(r.stderr,new RegExp(method+'.*preparation.*timed out.*snapshot'));
+      assert.equal(r.requests.some(x=>x.method==='thread/goal/set'),false);
+      assert.deepEqual(r.events,[]);
+    });
+  }
+
+  it('does not apply the preparation deadline to the running resumed goal', async () => {
+    await lifecycle(['--model','luna','--goal','--resume','goal-thread'],'resumeLongRunning', {
+      signal:'SIGTERM',expected:143,
+      beforeSignal: async (_cli, _server, _worker, getExit) => {
+        // Longer than the documented 10-second preparation deadline.
+        await sleep(10_250);
+        assert.equal(getExit(),undefined,'a confirmed goal has no default execution timeout');
+      },
+    });
+  });
+
+  for (const [scenario,pattern] of [
+    ['resumeSnapshotUnexpected',/published an unexpected goal state: active/],
+    ['resumeFatalPreparation',/thread\/resume.*resume failed/],
+    ['resumeUnexpectedTurn',/thread\/resume.*unexpected turn/],
+  ]) {
+    it('fails before setting a goal on preparation error: '+scenario, () => {
+      const r = invoke(['--model','luna','--goal','--resume','goal-thread'],scenario);
+      assert.equal(r.status,2,r.stderr);
+      assert.match(r.stderr,pattern);
+      assert.equal(r.requests.some(x=>x.method==='thread/goal/set'),false);
+      assert.deepEqual(r.events,[]);
+    });
+  }
+
+  for (const [status,event] of [['paused','paused'],['blocked','blocked'],['budgetLimited','budget_limited'],['usageLimited','usage_limited']]) {
+    it('reports the new resumed goal terminal state rather than success: '+status, () => {
+      const r = invoke(['--model','luna','--goal','--resume','goal-thread'],'resumeTerminal:'+status);
+      assert.equal(r.status,2,r.stderr);
+      assert.match(r.stderr,new RegExp('goal ended in state '+status));
+      assert.deepEqual(r.events.map(e=>e.event),['codex.goal.created','codex.goal.'+event]);
+      assert.equal(r.events.at(-1).status,status);
+      assert.equal(r.events.at(-1).source,'thread/goal/get');
+      assert.equal(r.events.at(-1).final,true);
+    });
+  }
 
   for (const scenario of ['resumeClearedDuringRun','resumeClearedBeforeSetReply']) {
     it('still fails if the newly created goal is actually cleared: '+scenario, () => {
