@@ -442,9 +442,13 @@ crossmodel --model luna --worktree /tmp/wt-feature --write --network \
   already active goal with `--resume <id|last>`, repeat the original objective and,
   if specified, its original budget (otherwise the existing budget is retained).
   An active goal with a different objective or budget is refused before loading it.
-  An existing non-active goal (paused, blocked, budget/usage-limited or complete) is
-  never replaced or reactivated by `--resume`; start a new goal without `--resume`.
-  Resuming a thread with no goal still creates a goal on that thread.
+  An existing paused, blocked or budget/usage-limited goal is never replaced or
+  reactivated by `--resume`; start a new goal without `--resume` in those cases.
+  Resuming a thread with no goal (including a previously cleared goal) creates a
+  fresh goal on that thread. A completed goal is explicitly cleared before creating
+  a fresh one, with new accounting and the requested budget (or the server default).
+  The resume/clear snapshots are consumed before creation; previous goal state and
+  turn output are not treated as part of the new goal's result.
   Like ordinary exec, neither the hard timeout nor idle watchdog is enabled by default;
   use `--timeout` or `--idle-timeout` for an unattended run that must terminate.
   `--fallback`, `--second-opinion` and `--dry-run` are refused with either goal flag:
