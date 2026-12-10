@@ -1,6 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import Anthropic from '@anthropic-ai/sdk';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, linkSync, renameSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -38,21 +39,25 @@ async function server(handler, fn) {
   await new Promise((r) => s.listen(0, '127.0.0.1', r));
   try { await fn(`http://127.0.0.1:${s.address().port}`); } finally { await new Promise((r) => s.close(r)); }
 }
-function reply(res, content, stop_reason = 'end_turn') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model: opts.model, content, stop_reason, usage: { input_tokens: 12, output_tokens: 3 } })); }
 function call(name, input) { return [{ type: 'tool_use', id: 'tool_1', name, input }]; }
-function replyStream(res, text) {
-  res.writeHead(200, { 'content-type': 'text/event-stream' });
-  const events = [
-    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: opts.model, content: [], stop_reason: null, usage: { input_tokens: 12, output_tokens: 0 } } },
-    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
-    { type: 'content_block_stop', index: 0 },
-    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 3 } },
+function sseEvents(content, stop_reason = 'end_turn', usage = { input_tokens: 12, output_tokens: 3 }) {
+  return [
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: opts.model, content: [], stop_reason: null, usage: { input_tokens: usage.input_tokens, output_tokens: 0 } } },
+    ...content.flatMap((block, index) => [
+      { type: 'content_block_start', index, content_block: block.type === 'text' ? { type: 'text', text: '' } : block.type === 'tool_use' ? { ...block, input: {} } : block },
+      ...(block.type === 'text' ? [{ type: 'content_block_delta', index, delta: { type: 'text_delta', text: block.text } }] : block.type === 'tool_use' ? [{ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } }] : []),
+      { type: 'content_block_stop', index },
+    ]),
+    { type: 'message_delta', delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: usage.output_tokens } },
     { type: 'message_stop' },
   ];
-  for (const e of events) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
-  res.end();
 }
+const encodeSSE = e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
+function reply(res, content, stop_reason = 'end_turn', usage) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  res.end(sseEvents(content, stop_reason, usage).map(encodeSSE).join(''));
+}
+function replyStream(res, text) { reply(res, [{ type: 'text', text }]); }
 
 function fakeClient(...responses) {
   const requests = [], counts = [];
@@ -65,10 +70,9 @@ function fakeClient(...responses) {
   };
   return { requests, counts, client: { messages: {
     countTokens: async (body, { signal }) => { counts.push({ body: structuredClone(body), signal }); return { input_tokens: 100 }; },
-    create: async (body, options) => request('create', body, options),
     stream: (body, options) => {
       const response = request('stream', body, options);
-      return { on(name, listener) { assert.equal(name, 'streamEvent'); listener(); return this; }, finalMessage: async () => response };
+      return { on(name, listener) { assert.ok(['connect', 'streamEvent'].includes(name)); listener(); return this; }, finalMessage: async () => response };
     },
   } } };
 }
@@ -95,10 +99,10 @@ test('thinking-only max_tokens after a tool turn retries the same turn and retur
 
 test('effort and override select token ceiling and SDK transport', async () => {
   for (const [effort, maxTokens, expected, method] of [
-    [undefined, undefined, 8192, 'create'], ['low', undefined, 8192, 'create'],
-    ['medium', undefined, 16384, 'create'], ['high', undefined, 32000, 'stream'],
+    [undefined, undefined, 8192, 'stream'], ['low', undefined, 8192, 'stream'],
+    ['medium', undefined, 16384, 'stream'], ['high', undefined, 32000, 'stream'],
     ['xhigh', undefined, 64000, 'stream'], ['max', undefined, 64000, 'stream'],
-    ['high', 4000, 4000, 'create'], ['low', 16385, 16385, 'stream'],
+    ['high', 4000, 4000, 'stream'], ['low', 16385, 16385, 'stream'],
   ]) {
     const { client, requests } = fakeClient(answer);
     const r = await runAnthropic({ ...opts, client, effort, maxTokens });
@@ -132,7 +136,7 @@ test('max_tokens retries only once with a capped ceiling; a nonempty text is ret
     assert.equal(r.ok, false);
     assert.match(r.error, new RegExp(`max_tokens esgotado no pensamento \\(teto ${retryLimit}\\)`));
     assert.deepEqual(requests.map(r => r.body.max_tokens), [maxTokens, retryLimit]);
-    assert.equal(requests[1].method, retryLimit > 16384 ? 'stream' : 'create');
+    assert.equal(requests[1].method, 'stream');
     assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
   }
   const { client, requests } = fakeClient(message(answer.content, 'max_tokens'));
@@ -140,6 +144,19 @@ test('max_tokens retries only once with a capped ceiling; a nonempty text is ret
   assert.equal(truncated.text, 'OK');
   assert.equal(truncated.stop_reason, 'max_tokens');
   assert.equal(requests.length, 1);
+});
+
+test('high effort thinking exhaustion accounts for both attempts without changing context or ceiling', async () => {
+  const { client, requests } = fakeClient(
+    message([thinking], 'max_tokens', { input_tokens: 12, output_tokens: 32000 }),
+    message([thinking], 'max_tokens', { input_tokens: 12, output_tokens: 64000 }),
+  );
+  const r = await runAnthropic({ ...opts, client, effort: 'high' });
+  assert.match(r.error, /max_tokens esgotado no pensamento \(teto 64000\)/);
+  assert.deepEqual(r.usage, { input_tokens: 24, output_tokens: 96000 });
+  assert.deepEqual(requests.map(r => r.body.max_tokens), [32000, 64000]);
+  assert.deepEqual(requests.map(r => [r.body.model, r.body.output_config]), Array(2).fill([opts.model, { effort: 'high' }]));
+  assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
 });
 
 test('tool blocks execute only with stop_reason tool_use', async () => {
@@ -183,7 +200,7 @@ test('tool_use cut off by max_tokens never executes or enters history', async ()
   const events = [];
   const r = await runAnthropic({ ...opts, client, effort: 'medium', onEvent: e => events.push(e) });
   assert.equal(r.text, 'OK', r.error);
-  assert.deepEqual(requests.map(r => [r.method, r.body.max_tokens]), [['create', 16384], ['stream', 32768], ['create', 16384]]);
+  assert.deepEqual(requests.map(r => [r.method, r.body.max_tokens]), [['stream', 16384], ['stream', 32768], ['stream', 16384]]);
   assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
   assert.deepEqual(requests[2].body.messages[1].content, complete.content);
   assert.deepEqual(events.filter(e => e.kind !== 'usage').map(e => e.text), ['tool: list_files']);
@@ -213,7 +230,7 @@ test('failed stream returns latest reported usage without counting snapshots twi
   const client = { messages: { stream() {
     let listener;
     return {
-      on(name, fn) { assert.equal(name, 'streamEvent'); listener = fn; return this; },
+      on(name, fn) { if (name === 'streamEvent') listener = fn; return this; },
       async finalMessage() {
         listener({}, { usage: { input_tokens: 18, output_tokens: 1 } });
         listener({}, { usage: { input_tokens: 18, output_tokens: 5 } });
@@ -275,7 +292,7 @@ test('budget admission counts exact context and bounds every turn and max_tokens
   const exact = fakeClient(answer);
   assert.equal((await runAnthropic({ ...opts, client: exact.client, effort: 'high', budgetTokens: 7273 })).ok, true);
   assert.equal(exact.requests[0].body.max_tokens, 1024);
-  assert.equal(exact.requests[0].method, 'create');
+  assert.equal(exact.requests[0].method, 'stream');
   const noBudget = fakeClient(answer);
   assert.equal((await runAnthropic({ ...opts, client: noBudget.client, effort: 'high' })).ok, true);
   assert.equal(noBudget.counts.length, 0);
@@ -354,7 +371,7 @@ test('input above countTokens but within entrada_adm continues without estimativ
     assert.equal(r.text, 'OK');
     assert.equal(requests.length, 3);
     assert.equal(counts.length, 3);
-    assert.ok(requests.every(r => r.method === (effort === 'low' ? 'create' : 'stream')));
+    assert.ok(requests.every(r => r.method === 'stream'));
     assert.deepEqual(events.map(e => e.kind), ['usage', 'usage', 'usage']);
     assert.deepEqual(events.map(e => e.usage.input_tokens), actualInputs);
     assert.deepEqual(r.usage, { input_tokens: 4406, output_tokens: 9 });
@@ -382,24 +399,100 @@ test('budget debits network failure reservation before retry and readmits max_to
   assert.equal(blocked.counts.length, 1);
 });
 
-test('stream activity resets idle but not the total deadline; stalled streams abort', async () => {
-  for (const active of [true, false]) {
-    let streamEvents = 0;
-    const client = { messages: { stream(body, { signal }) {
-      let listener;
-      return {
-        on(name, fn) { assert.equal(name, 'streamEvent'); listener = fn; return this; },
-        finalMessage() { return new Promise((resolve, reject) => {
-          const interval = active ? setInterval(() => { streamEvents++; listener(); }, 20) : null;
-          signal.addEventListener('abort', () => { clearInterval(interval); reject(Error('aborted')); }, { once: true });
-        }); },
+// Exercise the installed SDK's real SSE decoder and raw-byte idle watchdog,
+// without opening a socket or invoking the Anthropic API.
+function timedSSE(timeline, signal, trace) {
+  let timer;
+  const body = new ReadableStream({
+    start(controller) {
+      let i = 0;
+      const next = () => {
+        if (i === timeline.length) { controller.close(); return; }
+        const [delay, event] = timeline[i++];
+        timer = setTimeout(() => {
+          trace.push(event.delta?.type ?? event.type);
+          controller.enqueue(new TextEncoder().encode(encodeSSE(event)));
+          next();
+        }, delay);
       };
-    } } };
-    const r = await runAnthropic({ ...opts, client, effort: 'high', idleMs: 150, timeoutMs: 400 });
-    assert.equal(r.ok, false);
-    assert.match(r.error, active ? /timed out after 400ms/ : /idle timeout after 150ms/);
-    if (active) assert.ok(streamEvents > 1);
+      signal.addEventListener('abort', () => { clearTimeout(timer); controller.error(new DOMException('aborted', 'AbortError')); }, { once: true });
+      next();
+    },
+    cancel() { clearTimeout(timer); },
+  });
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+}
+
+test('real SDK stream: thinking and ping activity survive idle; idle and total deadline still abort', async t => {
+  const [start, ...completion] = sseEvents(answer.content);
+  const thinkStart = { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } };
+  const delta = { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'synthetic private thought' } };
+  const sig = { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'synthetic signature' } };
+  const stop = { type: 'content_block_stop', index: 0 };
+  const ping = { type: 'ping' };
+  const finish = completion.map(e => e.index === 0 ? { ...e, index: 1 } : e);
+  for (const [label, idleMs, timeoutMs, timeline, expected] of [
+    ['thinking + ping', 180, 3000, [[0, start], [0, thinkStart], [70, delta], [70, delta], [70, ping], [70, ping], [70, ping], [70, sig], [0, stop], ...finish.map(e => [0, e])], 'OK'],
+    ['silent body with idle enabled', 100, 3000, [[0, start], [0, thinkStart], [500, delta]], 'idle timeout after 100ms'],
+    ['active body with hard deadline', 180, 250, [[0, start], [0, thinkStart], ...Array.from({ length: 15 }, () => [50, delta])], 'timed out after 250ms'],
+  ]) {
+    const wire = [], parsed = [], progress = [];
+    const sdk = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (_url, init) => {
+      assert.equal(JSON.parse(init.body).stream, true);
+      return timedSSE(timeline, init.signal, wire);
+    } });
+    const originalStream = sdk.messages.stream.bind(sdk.messages);
+    sdk.messages.stream = (body, options) => {
+      assert.equal(options.streamIdleTimeout, idleMs);
+      const stream = originalStream(body, options);
+      stream.on('streamEvent', e => parsed.push(e.delta?.type ?? e.type));
+      return stream;
+    };
+    const r = await runAnthropic({ ...opts, client: sdk, effort: 'high', maxTokens: 8192, idleMs, timeoutMs, onEvent: e => progress.push(e) });
+    t.diagnostic(`${label}: wire=[${wire.join(', ')}]; streamEvent=[${parsed.join(', ')}]; outcome=${r.error ?? r.text}`);
+    if (expected === 'OK') {
+      assert.equal(r.text, 'OK', r.error);
+      assert.equal(parsed.filter(e => e === 'thinking_delta').length, 2);
+      assert.equal(wire.filter(e => e === 'ping').length, 3);
+      assert.ok(!parsed.includes('ping'), 'SDK filters transport pings');
+    } else {
+      assert.equal(r.ok, false);
+      assert.equal(r.error, expected === 'timed out after 250ms' ? expected + ' (explicit --timeout)' : expected);
+      assert.deepEqual(r.usage, { input_tokens: 12, output_tokens: 0 });
+      if (label === 'active body with hard deadline') assert.ok(parsed.includes('thinking_delta'));
+    }
+    assert.ok(!JSON.stringify(progress).includes(delta.delta.thinking));
   }
+});
+
+test('idle off disables the SDK 300s watchdog even for the old non-streaming ceiling', async t => {
+  const originalFetch = globalThis.fetch;
+  const originalTimer = globalThis.setTimeout;
+  const wire = [];
+  let expectedMaxTokens;
+  let implicitWatchdogs = 0;
+  // If the old hidden default is still armed, reproduce its expiration quickly.
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 300_000) { implicitWatchdogs++; return originalTimer(fn, 20, ...args); }
+    return originalTimer(fn, ms, ...args);
+  };
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.max_tokens, expectedMaxTokens);
+    assert.equal(body.stream, true);
+    const events = sseEvents(answer.content);
+    return timedSSE(events.map((e, i) => [i === 1 ? 80 : 0, e]), init.signal, wire);
+  };
+  try {
+    for (const [effort, ceiling] of [['low', 8192], ['high', 32000]]) {
+      expectedMaxTokens = ceiling;
+      wire.length = 0;
+      const r = await runAnthropicProduction({ ...opts, effort, idleMs: 0 });
+      t.diagnostic(`idle off, effort=${effort}: wire=[${wire.join(', ')}]; implicit 300s timers=${implicitWatchdogs}; outcome=${r.error ?? r.text}`);
+      assert.equal(r.text, 'OK', r.error);
+      assert.equal(implicitWatchdogs, 0);
+    }
+  } finally { globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimer; }
 });
 
 test('answer, usage, effort and retry', async () => {
@@ -452,8 +545,10 @@ test('CLI error does not expose fake key on stdout stderr or log', async () => {
   });
 });
 test('default turn cap and hard deadline', async () => {
-  let n = 0;
-  await server((body, res) => { n++; reply(res, call('read_file', { path: 'ok.txt' }), 'tool_use'); }, async baseURL => { const r = await runAnthropic({ ...opts, baseURL }); assert.equal(n, 40); assert.match(r.error, /40/); });
+  const capped = fakeClient(...Array.from({ length: 40 }, () => message(call('list_files', { path: '.' }), 'tool_use')), answer);
+  const r = await runAnthropic({ ...opts, client: capped.client });
+  assert.equal(capped.requests.length, 40);
+  assert.match(r.error, /Tool turn limit reached \(40\)/);
   await server((body, res) => { res.writeHead(529, { 'retry-after': '1', 'content-type': 'application/json' }); res.end('{"error":{"message":"overloaded"}}'); }, async baseURL => { const start = Date.now(); const r = await runAnthropic({ ...opts, baseURL, timeoutMs: 100 }); assert.match(r.error, /timed out/); assert.ok(Date.now() - start < 2000); });
 });
 test('grep and list_files provide bounded read-only results', async () => {
@@ -465,16 +560,30 @@ test('grep and list_files provide bounded read-only results', async () => {
   }
 });
 
-test('tool call and total output budgets', async () => {
-  await server((body, res) => reply(res, Array.from({ length: 9 }, (_, i) => ({ type: 'tool_use', id: `id_${i}`, name: 'read_file', input: { path: 'ok.txt' } })), 'tool_use'), async baseURL => {
-    const r = await runAnthropic({ ...opts, baseURL }); assert.match(r.error, /8 per turn/);
-  });
+test('all 12 tool calls in a single turn execute in order; total output budget remains', async () => {
+  writeFileSync(path.join(root, 'twelve.txt'), 'twelve calls');
+  execFileSync('git', ['-C', root, 'add', '--', 'twelve.txt']); fixtureHead(root);
+  const calls = Array.from({ length: 12 }, (_, i) => ({ type: 'tool_use', id: `id_${i}`, name: 'read_file', input: { path: 'twelve.txt' } }));
+  const sent = [];
+  const client = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(body.stream, true);
+    sent.push({ body });
+    const events = sent.length === 1 ? sseEvents(calls, 'tool_use') : sseEvents(answer.content);
+    return new Response(events.map(encodeSSE).join(''), { headers: { 'content-type': 'text/event-stream' } });
+  } });
+  const r = await runAnthropic({ ...opts, client });
+  assert.equal(r.text, 'OK', r.error);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1].body.messages.at(-1).content, calls.map(c => ({ type: 'tool_result', tool_use_id: c.id, content: 'twelve calls' })));
   writeFileSync(path.join(root, 'large.txt'), 'x'.repeat(65536));
   execFileSync('git', ['-C', root, 'add', '--', 'large.txt']); fixtureHead(root);
-  let requests = 0;
-  await server((body, res) => { requests++; reply(res, Array.from({ length: 8 }, (_, i) => ({ type: 'tool_use', id: `id_${requests}_${i}`, name: 'read_file', input: { path: 'large.txt' } })), 'tool_use'); }, async baseURL => {
-    const r = await runAnthropic({ ...opts, baseURL }); assert.match(r.error, /512 KiB/); assert.equal(requests, 2);
-  });
+  const fullTurn = n => message(Array.from({ length: 8 }, (_, i) => ({ type: 'tool_use', id: `id_${n}_${i}`, name: 'read_file', input: { path: 'large.txt' } })), 'tool_use');
+  const overflow = fakeClient(fullTurn(1), fullTurn(2), answer);
+  const failed = await runAnthropic({ ...opts, client: overflow.client });
+  assert.match(failed.error, /512 KiB/);
+  assert.equal(overflow.requests.length, 2);
+  assert.equal(overflow.requests[1].body.messages.at(-1).content.reduce((n, b) => n + Buffer.byteLength(b.content), 0), 512 * 1024);
 });
 test('idle timeout aborts a stalled API request', async () => {
   await server((body, res) => { setTimeout(() => { if (!res.destroyed) reply(res, [{ type: 'text', text: 'late' }]); }, 250); }, async baseURL => {
@@ -779,7 +888,7 @@ test('input token budget aborts before the next request', async () => {
   const repo = path.join(dir, 'token-fixture'); mkdirSync(repo); execFileSync('git', ['init', '-q', repo]);
   writeFileSync(path.join(repo, 'ok.txt'), 'SAFE'); execFileSync('git', ['-C', repo, 'add', '--', 'ok.txt']); fixtureHead(repo);
   let requests = 0;
-  await server((body, res) => { requests++; res.writeHead(200, { 'content-type':'application/json' }); res.end(JSON.stringify({ id:'msg', type:'message', role:'assistant', model:opts.model, content:call('read_file', { path:'ok.txt' }), stop_reason:'tool_use', usage:{ input_tokens: 600_000, output_tokens:1 } })); }, async baseURL => {
+  await server((body, res) => { requests++; reply(res, call('read_file', { path:'ok.txt' }), 'tool_use', { input_tokens: 600_000, output_tokens:1 }); }, async baseURL => {
     const r = await runAnthropic({ ...opts, cwd: repo, allowedRoots: [repo], baseURL }); assert.equal(r.ok, false); assert.match(r.error, /Input token limit.*1,000,000/, '1M input budget must stop the run'); assert.equal(requests, 2); assert.deepEqual(r.usage, { input_tokens: 1_200_000, output_tokens: 2 });
   });
 });
