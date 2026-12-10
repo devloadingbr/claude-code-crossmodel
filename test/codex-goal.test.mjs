@@ -33,15 +33,17 @@ setInterval(() => {}, 1000);
 const mode = process.env.GOAL_SCENARIO;
 const threadId = 'goal-thread';
 let goal = null;
-let started = false;
+let started = false, resumed = false;
 let resumeSnapshotPending = false, clearSnapshotPending = false;
 const completedBeforeResume = mode.startsWith('resumeComplete');
-const activeBeforeResume = ['resumeActive','resumeActiveBudgetChanged'].includes(mode);
+const activeBeforeResume = mode.startsWith('resumeActive');
+const driftAfterActiveConfirmation = activeBeforeResume && mode.includes('CreatedAt');
 if (activeBeforeResume || mode==='resumeMismatch' || mode.startsWith('resumeState:') || completedBeforeResume) {
   goal = {threadId,objective:mode==='resumeMismatch'?'old objective':process.env.GOAL_OBJECTIVE,
           tokenBudget:321,status:completedBeforeResume?'complete':mode.startsWith('resumeState:')?mode.split(':')[1]:'active',tokensUsed:9,createdAt:1};
   if (mode==='resumeCompleteDifferent') goal.objective='old objective';
   if (mode==='resumeCompleteMissingCreatedAtSet') goal.tokenBudget=null;
+  if (mode==='resumeActiveMissingCreatedAt') delete goal.createdAt;
 }
 const previousGoal = goal;
 const send = (x) => fs.writeSync(1,JSON.stringify(x)+'\n');
@@ -67,7 +69,11 @@ function runTurns() {
   goal={...goal,status:mode.startsWith('resumeTerminal:')?mode.split(':')[1]:mode==='budgetLimited'?'budgetLimited':'complete',tokensUsed:44,
     ...(changedBudget?{tokenBudget:777}:{})};
   if (mode==='resumeCompleteMissingCreatedAtUpdate') delete goal.createdAt;
+  if (mode.endsWith('CreatedAtDriftUpdate')) goal.createdAt=99;
+  if (mode==='newCreatedAtDisappearsUpdate') delete goal.createdAt;
   note('thread/goal/updated',{turnId:'t2',goal});
+  if (mode.endsWith('CreatedAtDriftFinal')) goal={...goal,createdAt:99};
+  if (mode==='newCreatedAtDisappearsFinal') { goal={...goal}; delete goal.createdAt; }
   if (changedBudget) goal={...goal,tokenBudget:888};
   // The terminal notification precedes the last usage and turn completion.
   note('thread/tokenUsage/updated',{turnId:'t2',tokenUsage:{total:{inputTokens:20,outputTokens:7}}});
@@ -84,6 +90,7 @@ readline.createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})
       reply(r.id,{thread:{id:threadId}});
       break;
     case 'thread/resume': {
+      resumed = true;
       // Resume publishes the persisted goal snapshot, including a cleared
       // notification for threads without one. It is not a new goal event.
       const persistedGoal = goal;
@@ -115,7 +122,7 @@ readline.createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})
         snapshot();
       } else if (lateSnapshot) setTimeout(snapshot,50);
       else if (!earlySnapshot) snapshot();
-      if (activeBeforeResume) runTurns();
+      if (activeBeforeResume && !driftAfterActiveConfirmation) runTurns();
       break;
     }
     case 'thread/goal/clear':
@@ -171,6 +178,9 @@ readline.createInterface({input:fs.createReadStream(null,{fd:0,autoClose:false})
         reply(r.id,{goal:stale});
       } else reply(r.id,{goal:mode==='badFinal'&&goal?.status==='complete'?null:
         ['resumeCompleteStaleFinal','resumeCompleteReusedCreatedAt'].includes(mode)&&started?previousGoal:goal});
+      // Active-resume regressions are delivered after the confirming get, so
+      // the tested mismatch is from the live update/final get, not early replay.
+      if (driftAfterActiveConfirmation && resumed && !started) runTurns();
       break;
     default: send({id:r.id,error:{code:-32601,message:'unexpected method '+r.method}});
   }
@@ -266,10 +276,10 @@ function cleanup(f) {
   }
 }
 
-function invoke(args, scenario = 'success') {
+function invoke(args, scenario = 'success', timeout = 12_000) {
   const f = fixture(scenario);
   try {
-    const result = spawnSync(process.execPath, [CLI, ...args, OBJECTIVE], { ...f.options, timeout: 12_000 });
+    const result = spawnSync(process.execPath, [CLI, ...args, OBJECTIVE], { ...f.options, timeout });
     assert.ifError(result.error);
     return f.result(result.status);
   } finally {
@@ -446,9 +456,34 @@ describe('codex goal CLI', () => {
     assert.equal(r.events.at(-1).event,'codex.goal.completed');
   });
 
+  it('preserves active-resume goal behavior when createdAt is missing', () => {
+    const r = invoke(['--model','luna','--goal','--resume','goal-thread'],'resumeActiveMissingCreatedAt');
+    assert.equal(r.status,0,r.stderr);
+    assert.deepEqual(r.events.map(e=>e.event),['codex.goal.resumed','codex.goal.completed']);
+  });
+
+  for (const [scenario,source] of [
+    ['newCreatedAtDriftUpdate','thread/goal/updated'],
+    ['newCreatedAtDriftFinal','thread/goal/get'],
+    ['newCreatedAtDisappearsUpdate','thread/goal/updated'],
+    ['newCreatedAtDisappearsFinal','thread/goal/get'],
+    ['resumeActiveCreatedAtDriftUpdate','thread/goal/updated'],
+    ['resumeActiveCreatedAtDriftFinal','thread/goal/get'],
+  ]) {
+    it('rejects changed or removed confirmed createdAt: '+scenario, () => {
+      const activeResume = scenario.startsWith('resumeActive');
+      const r = invoke(['--model','luna','--goal',...(activeResume?['--resume','goal-thread']:[])],scenario);
+      assert.equal(r.status,2,r.stderr);
+      assert.match(r.stderr,new RegExp(source+'.*did not confirm the same goal instance.*createdAt'));
+      assert.deepEqual(r.events.map(e=>e.event),[activeResume?'codex.goal.resumed':'codex.goal.created','codex.goal.state']);
+    });
+  }
+
   for (const [scenario,method] of [['resumeSnapshotMissing','thread/resume'],['resumeCompleteClearSnapshotMissing','thread/goal/clear']]) {
     it('bounds preparation without user timeout flags: '+scenario, () => {
-      const r = invoke(['--model','luna','--goal','--resume','goal-thread'],scenario);
+      // Allow startup and both preparation phases ample margin beyond the
+      // internal 10-second deadline; the harness must not be the first timeout.
+      const r = invoke(['--model','luna','--goal','--resume','goal-thread'],scenario,30_000);
       assert.equal(r.status,2,r.stderr);
       assert.match(r.stderr,new RegExp(method+'.*preparation.*timed out.*snapshot'));
       assert.equal(r.requests.some(x=>x.method==='thread/goal/set'),false);

@@ -451,12 +451,15 @@ crossmodel --model luna --worktree /tmp/wt-feature --write --network \
   turn output are not treated as part of the new goal's result.
   For a fresh goal on a resumed thread, each resume/clear preparation handshake
   has a 10-second deadline for its RPC reply and goal snapshot; if either is
-  missing, the call fails before creating a goal.
+  missing, the call fails before creating a goal. A fatal server error or an
+  unexpected turn start during preparation also fails the call instead of
+  risking work on a previous or concurrently running goal.
   A fresh goal on a resumed thread also requires the `ThreadGoal.createdAt` integer
-  from the Codex 0.173.0 app-server v2 protocol (creation time in Unix seconds, present
-  in goal/set, goal/get and goal/updated). It must remain unchanged through final
-  verification. Missing/invalid timestamps or an indistinguishable previous goal
-  with the same timestamp and objective are rejected rather than reported as success.
+  from the Codex 0.173.0 app-server v2 protocol (present in goal/set, goal/get and
+  goal/updated). In every goal mode, once `createdAt` is observed it must remain
+  unchanged through final verification. A missing/invalid timestamp for a fresh
+  goal on a resumed thread, or an indistinguishable previous goal, is rejected
+  rather than reported as success. Other goal modes do not require the field.
   Only an explicitly requested `--goal-budget` must remain unchanged; otherwise
   subsequent server budget updates are accepted.
   Like ordinary exec, neither the hard timeout nor idle watchdog is enabled by default;
