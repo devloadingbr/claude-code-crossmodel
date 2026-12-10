@@ -46,7 +46,7 @@ if (argv[0] === 'mesa') {
 // REFUSED rather than skipped — see the check further down. Adding a flag means adding it
 // here, which is the point: a flag the parser does not know about is a flag that silently
 // does nothing.
-const VALUE_FLAGS = new Set(['model', 'role', 'file', 'timeout', 'idle-timeout', 'schema', 'cwd', 'effort', 'resume', 'worktree', 'log', 'link', 'prefer', 'fallback', 'second-opinion', 'until']);
+const VALUE_FLAGS = new Set(['model', 'role', 'file', 'timeout', 'idle-timeout', 'budget-tokens', 'schema', 'cwd', 'effort', 'resume', 'worktree', 'log', 'link', 'prefer', 'fallback', 'second-opinion', 'until']);
 const BOOL_FLAGS = new Set(['write', 'network', 'quiet', 'no-stream', 'list', 'help', 'version', 'json', 'dry-run', 'no-enforce']);
 
 const flag = (name, fallback = null) => {
@@ -492,6 +492,9 @@ Options:
                      instead of redirecting stderr, which silences the live view.
   --effort <level>   reasoning effort, provider vocabulary (codex: minimal|low|medium|
                      high|xhigh). Omit for the provider default.
+  --budget-tokens N  anthropic-sdk only: admit each request against cumulative input
+                     + 5 × output tokens (positive integer), reserving estimated input
+                     and limiting output. Refuse requests with fewer than 1024 output tokens.
   --network          let the agent reach the network. OFF by default and requires --write.
                      Turn it on when the agent must run the project's real verification —
                      a test suite that talks to a local database cannot run without it, and
@@ -749,6 +752,9 @@ if (idleRaw !== null && idleRaw !== undefined) {
   }
 }
 
+const budgetRaw = flag('budget-tokens');
+const budgetTokens = budgetRaw === null ? undefined : Number(budgetRaw);
+
 // ── --worktree: make the recommended path the easy path ──────────────────────────────
 // The README has always said "point --write at an isolated git worktree". Saying it is not
 // the same as making it convenient, and the manual version (create, remember to remove,
@@ -767,6 +773,7 @@ if (idleRaw !== null && idleRaw !== undefined) {
     // was named at all, which either flag satisfies.
     cwd: cwd ?? flag('worktree') ?? undefined,
     effort: flag('effort') ?? undefined,
+    budgetTokens,
     network: has('network'),
     resume: flag('resume') ?? undefined,
   });
@@ -941,6 +948,7 @@ const onEvent = streaming
 if (reportProgress || logPath) {
   const bits = [alias, effort ?? 'default effort', write ? 'write' : 'read-only', `network: ${network ? 'on' : 'off'}`];
   if (resume) bits.push(`resume: ${resume}`);
+  if (budgetTokens !== undefined) bits.push(`token budget: ${budgetTokens}`);
   say(`crossmodel: ${bits.join(' · ')} in ${cwd ?? process.cwd()}`);
 }
 
@@ -957,6 +965,7 @@ const r = await callModel(alias, prompt, {
   cwd: cwd ?? undefined,
   write,
   effort: effort ?? undefined,
+  budgetTokens,
   network,
   resume: resume ?? undefined,
   onEvent,
@@ -964,8 +973,16 @@ const r = await callModel(alias, prompt, {
 
 clearInterval(heartbeat);
 
+const reportUsage = () => {
+  if (!r.usage) return;
+  const usage = `crossmodel: usage: ${r.usage.input_tokens} input tokens, ${r.usage.output_tokens} output tokens`;
+  if (!has('quiet')) console.error(usage);
+  if (logPath) { try { appendFileSync(logPath, `${usage}\n`); } catch { /* best-effort */ } }
+};
+
 if (!r.ok) {
   console.error(`crossmodel: call to ${alias} (${r.provider}/${r.model}) failed after ${r.ms}ms: ${r.error}`);
+  reportUsage();
   // A died-mid-run agent leaves two things behind: possibly-partial edits, and a session
   // that still holds everything it read. Say both, because the instinct is to relaunch —
   // and relaunching pays the expensive part (reading the repo) all over again.
@@ -1040,10 +1057,11 @@ if (!has('quiet')) {
   }
   if (write) console.error('crossmodel: review the diff and commit yourself — the model did neither.');
 }
-if (r.usage) {
-  const usage = `crossmodel: usage: ${r.usage.input_tokens} input tokens, ${r.usage.output_tokens} output tokens`;
-  if (!has('quiet')) console.error(usage);
-  if (logPath) { try { appendFileSync(logPath, `${usage}\n`); } catch { /* best-effort */ } }
+reportUsage();
+if (r.stop_reason === 'max_tokens') {
+  const warning = 'crossmodel: aviso: saída cortada por max_tokens';
+  console.error(warning);
+  if (logPath) { try { appendFileSync(logPath, `${warning}\n`); } catch { /* best-effort */ } }
 }
 if (logPath) { try { appendFileSync(logPath, `\n${r.text}\n`); } catch { /* best-effort */ } }
 process.stdout.write(r.text);

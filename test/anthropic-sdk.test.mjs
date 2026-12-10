@@ -11,7 +11,7 @@ const dir = mkdtempSync(path.join(os.tmpdir(), 'sdk-test-'));
 const originalHome = process.env.HOME;
 const testHome = path.join(dir, 'test-home'); mkdirSync(testHome);
 process.env.HOME = testHome;
-const { runAnthropic } = await import('../lib/anthropic-sdk.mjs');
+const { runAnthropic: runAnthropicProduction, runAnthropicForTest: runAnthropic } = await import('../lib/anthropic-sdk.mjs');
 const { capabilityError, BUILTIN_MODELS } = await import('../lib/providers.mjs');
 after(() => { if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome; rmSync(dir, { recursive: true, force: true }); });
 const root = path.join(dir, 'id_repo'); mkdirSync(root);
@@ -25,25 +25,386 @@ function fixtureHead(repo) {
 }
 const preload = path.join(dir, 'fake-fetch.mjs');
 writeFileSync(preload, `const original = globalThis.fetch; globalThis.fetch = (input, init) => { const url = new URL(typeof input === 'string' ? input : input.url); if (url.origin !== 'https://api.anthropic.com') throw Error('unexpected Anthropic origin: ' + url.origin); const fake = new URL(process.env.FAKE_TEST_ENDPOINT); url.protocol = fake.protocol; url.host = fake.host; return original(url, init); };`);
-function configFor(home, roots = [root]) {
+function configFor(home, roots = [root], maxTokens) {
   const configDir = path.join(home, '.claude', 'crossmodel');
   mkdirSync(configDir, { recursive: true });
-  writeFileSync(path.join(configDir, 'crossmodel.config.json'), JSON.stringify({ providers: { 'anthropic-sdk': { allowedRoots: roots } } }));
+  writeFileSync(path.join(configDir, 'crossmodel.config.json'), JSON.stringify({ providers: { 'anthropic-sdk': { allowedRoots: roots, maxTokens } } }));
 }
 const key = 'sk-ant-api03-' + randomBytes(24).toString('hex');
 const keyFile = path.join(dir, 'fake.key');
 const opts = { model: 'claude-haiku-5-5', prompt: 'test', cwd: root, apiKey: key, timeoutMs: 5000, allowedRoots: [root] };
 async function server(handler, fn) {
-  const s = createServer(async (req, res) => { let body = ''; for await (const c of req) body += c; handler(JSON.parse(body), res); });
+  const s = createServer(async (req, res) => { let body = ''; for await (const c of req) body += c; handler(JSON.parse(body), res, req); });
   await new Promise((r) => s.listen(0, '127.0.0.1', r));
   try { await fn(`http://127.0.0.1:${s.address().port}`); } finally { await new Promise((r) => s.close(r)); }
 }
 function reply(res, content, stop_reason = 'end_turn') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model: opts.model, content, stop_reason, usage: { input_tokens: 12, output_tokens: 3 } })); }
 function call(name, input) { return [{ type: 'tool_use', id: 'tool_1', name, input }]; }
+function replyStream(res, text) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const events = [
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: opts.model, content: [], stop_reason: null, usage: { input_tokens: 12, output_tokens: 0 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 3 } },
+    { type: 'message_stop' },
+  ];
+  for (const e of events) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+  res.end();
+}
+
+function fakeClient(...responses) {
+  const requests = [], counts = [];
+  const request = (method, body, { signal }) => {
+    requests.push({ method, body: structuredClone(body), signal });
+    assert.ok(responses.length, 'unexpected SDK request');
+    const response = responses.shift();
+    if (response instanceof Error) throw response;
+    return response;
+  };
+  return { requests, counts, client: { messages: {
+    countTokens: async (body, { signal }) => { counts.push({ body: structuredClone(body), signal }); return { input_tokens: 100 }; },
+    create: async (body, options) => request('create', body, options),
+    stream: (body, options) => {
+      const response = request('stream', body, options);
+      return { on(name, listener) { assert.equal(name, 'streamEvent'); listener(); return this; }, finalMessage: async () => response };
+    },
+  } } };
+}
+const message = (content, stop_reason = 'end_turn', usage = { input_tokens: 12, output_tokens: 3 }) => ({ content, stop_reason, usage });
+const thinking = { type: 'thinking', thinking: 'synthetic thought', signature: 'synthetic signature' };
+const redactedThinking = { type: 'redacted_thinking', data: 'synthetic opaque data' };
+const answer = message([{ type: 'text', text: 'OK' }]);
+
+test('thinking-only max_tokens after a tool turn retries the same turn and returns text', async () => {
+  writeFileSync(path.join(root, 'regression.txt'), 'synthetic committed text');
+  execFileSync('git', ['-C', root, 'add', '--', 'regression.txt']); fixtureHead(root);
+  const content = [thinking, redactedThinking, ...call('read_file', { path: 'regression.txt' })];
+  const { client, requests } = fakeClient(message(content, 'tool_use'), message([thinking], 'max_tokens'), answer);
+  const r = await runAnthropic({ ...opts, client, effort: 'high', maxTurns: 2 });
+  assert.equal(r.text, 'OK', r.error);
+  assert.deepEqual(r.usage, { input_tokens: 36, output_tokens: 9 });
+  assert.deepEqual(requests.map(r => [r.method, r.body.max_tokens]), [['stream', 32000], ['stream', 32000], ['stream', 64000]]);
+  const history = requests[1].body.messages;
+  assert.deepEqual(history[1], { role: 'assistant', content });
+  assert.deepEqual(history[2].content[0], { type: 'tool_result', tool_use_id: 'tool_1', content: 'synthetic committed text' });
+  assert.deepEqual(requests[2].body.messages, history);
+  assert.equal(requests[0].signal, requests[2].signal);
+});
+
+test('effort and override select token ceiling and SDK transport', async () => {
+  for (const [effort, maxTokens, expected, method] of [
+    [undefined, undefined, 8192, 'create'], ['low', undefined, 8192, 'create'],
+    ['medium', undefined, 16384, 'create'], ['high', undefined, 32000, 'stream'],
+    ['xhigh', undefined, 64000, 'stream'], ['max', undefined, 64000, 'stream'],
+    ['high', 4000, 4000, 'create'], ['low', 16385, 16385, 'stream'],
+  ]) {
+    const { client, requests } = fakeClient(answer);
+    const r = await runAnthropic({ ...opts, client, effort, maxTokens });
+    assert.equal(r.text, 'OK', r.error);
+    assert.equal(requests[0].method, method);
+    assert.equal(requests[0].body.max_tokens, expected);
+    assert.deepEqual(requests[0].body.output_config, effort ? { effort } : undefined);
+  }
+  for (const maxTokens of [0, -1, 1.5, 64001, '32000', null]) {
+    const { client, requests } = fakeClient();
+    const r = await runAnthropic({ ...opts, client, maxTokens });
+    assert.match(r.error, /maxTokens must be an integer/);
+    assert.equal(requests.length, 0);
+  }
+});
+
+test('effort table ignores inherited Object prototype keys', async () => {
+  for (const effort of ['constructor', 'toString', '__proto__']) {
+    const { client, requests } = fakeClient(answer);
+    const r = await runAnthropic({ ...opts, client, effort });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(requests[0].body.max_tokens, 8192);
+  }
+});
+
+test('max_tokens retries only once with a capped ceiling; a nonempty text is returned', async () => {
+  const exhausted = message([thinking], 'max_tokens');
+  for (const [maxTokens, retryLimit] of [[8192, 16384], [16384, 32768], [40000, 64000], [64000, 64000]]) {
+    const { client, requests } = fakeClient(exhausted, exhausted);
+    const r = await runAnthropic({ ...opts, client, maxTokens });
+    assert.equal(r.ok, false);
+    assert.match(r.error, new RegExp(`max_tokens esgotado no pensamento \\(teto ${retryLimit}\\)`));
+    assert.deepEqual(requests.map(r => r.body.max_tokens), [maxTokens, retryLimit]);
+    assert.equal(requests[1].method, retryLimit > 16384 ? 'stream' : 'create');
+    assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
+  }
+  const { client, requests } = fakeClient(message(answer.content, 'max_tokens'));
+  const truncated = await runAnthropic({ ...opts, client });
+  assert.equal(truncated.text, 'OK');
+  assert.equal(truncated.stop_reason, 'max_tokens');
+  assert.equal(requests.length, 1);
+});
+
+test('tool blocks execute only with stop_reason tool_use', async () => {
+  for (const stopReason of ['end_turn', 'stop_sequence', 'model_context_window_exceeded', null]) {
+    for (const text of [[], answer.content]) {
+      const { client, requests } = fakeClient(message([...text, ...call('list_files', { path: '.' })], stopReason), answer);
+      const events = [];
+      const r = await runAnthropic({ ...opts, client, onEvent: e => events.push(e) });
+      assert.equal(requests.length, 1);
+      assert.deepEqual(events.map(e => e.kind), ['usage']);
+      if (text.length) {
+        assert.equal(r.ok, true, r.error);
+        assert.equal(r.text, 'OK');
+        assert.equal(r.stop_reason, stopReason);
+      } else {
+        assert.equal(r.ok, false);
+        assert.match(r.error, /tools were not executed/);
+      }
+    }
+  }
+});
+
+test('pause_turn sends all assistant blocks back and continues; refusal is an error', async () => {
+  const content = [thinking, redactedThinking, { type: 'text', text: 'partial pause' }];
+  const paused = fakeClient(message(content, 'pause_turn'), answer);
+  assert.equal((await runAnthropic({ ...opts, client: paused.client })).text, 'OK');
+  assert.deepEqual(paused.requests[1].body.messages, [{ role: 'user', content: opts.prompt }, { role: 'assistant', content }]);
+  const refused = fakeClient(message([...answer.content, ...call('list_files', { path: '.' })], 'refusal'));
+  const events = [];
+  const r = await runAnthropic({ ...opts, client: refused.client, onEvent: e => events.push(e) });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /refusal/);
+  assert.deepEqual(events.filter(e => e.kind !== 'usage'), []);
+  assert.equal(refused.requests.length, 1);
+});
+
+test('tool_use cut off by max_tokens never executes or enters history', async () => {
+  const truncated = message([...answer.content, ...call('read_file', {})], 'max_tokens');
+  const complete = message(call('list_files', { path: '.' }), 'tool_use');
+  const { client, requests } = fakeClient(truncated, complete, answer);
+  const events = [];
+  const r = await runAnthropic({ ...opts, client, effort: 'medium', onEvent: e => events.push(e) });
+  assert.equal(r.text, 'OK', r.error);
+  assert.deepEqual(requests.map(r => [r.method, r.body.max_tokens]), [['create', 16384], ['stream', 32768], ['create', 16384]]);
+  assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
+  assert.deepEqual(requests[2].body.messages[1].content, complete.content);
+  assert.deepEqual(events.filter(e => e.kind !== 'usage').map(e => e.text), ['tool: list_files']);
+  const exhausted = fakeClient(truncated, truncated);
+  const failedEvents = [];
+  const failed = await runAnthropic({ ...opts, client: exhausted.client, onEvent: e => failedEvents.push(e) });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /max_tokens esgotado durante tool_use \(teto 16384\)/);
+  assert.equal(exhausted.requests.length, 2);
+  assert.deepEqual(failedEvents.filter(e => e.kind !== 'usage'), []);
+});
+
+test('error after partial consumption returns accumulated usage', async () => {
+  const { client, requests } = fakeClient(message(call('list_files', { path: '.' }), 'tool_use'), Error('synthetic transport failure'));
+  const r = await runAnthropic({ ...opts, client });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /synthetic transport failure/);
+  assert.deepEqual(r.usage, { input_tokens: 12, output_tokens: 3 });
+  assert.equal(requests.length, 2);
+  const refusal = fakeClient(message([], 'refusal', { input_tokens: 7, output_tokens: 2 }));
+  assert.deepEqual((await runAnthropic({ ...opts, client: refusal.client })).usage, { input_tokens: 7, output_tokens: 2 });
+  const noResponse = fakeClient(Error('synthetic initial error'));
+  assert.deepEqual((await runAnthropic({ ...opts, client: noResponse.client })).usage, { input_tokens: 0, output_tokens: 0 });
+});
+
+test('failed stream returns latest reported usage without counting snapshots twice', async () => {
+  const client = { messages: { stream() {
+    let listener;
+    return {
+      on(name, fn) { assert.equal(name, 'streamEvent'); listener = fn; return this; },
+      async finalMessage() {
+        listener({}, { usage: { input_tokens: 18, output_tokens: 1 } });
+        listener({}, { usage: { input_tokens: 18, output_tokens: 5 } });
+        throw Error('synthetic interrupted stream');
+      },
+    };
+  } } };
+  const events = [];
+  const r = await runAnthropic({ ...opts, client, effort: 'high', onEvent: e => events.push(e) });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /interrupted stream/);
+  assert.deepEqual(r.usage, { input_tokens: 18, output_tokens: 5 });
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].usage, r.usage);
+});
+
+test('usage event for every turn and retry contains only numeric usage and safe labels', async () => {
+  const secretMarker = 'synthetic private content marker';
+  const { client } = fakeClient(
+    message([{ type: 'text', text: secretMarker }, thinking, redactedThinking], 'pause_turn', { input_tokens: 10, output_tokens: 2, extra: secretMarker }),
+    message([thinking], 'max_tokens', { input_tokens: 20, output_tokens: 4 }),
+    message(answer.content, 'end_turn', { input_tokens: 30, output_tokens: 6 }),
+  );
+  const events = [];
+  const r = await runAnthropic({ ...opts, client, onEvent: e => events.push(e) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(events.map(({ kind, turn, attempt, usage, cumulative, weighted_tokens }) => ({ kind, turn, attempt, usage, cumulative, weighted_tokens })), [
+    { kind: 'usage', turn: 1, attempt: 1, usage: { input_tokens: 10, output_tokens: 2 }, cumulative: { input_tokens: 10, output_tokens: 2 }, weighted_tokens: 20 },
+    { kind: 'usage', turn: 2, attempt: 1, usage: { input_tokens: 20, output_tokens: 4 }, cumulative: { input_tokens: 30, output_tokens: 6 }, weighted_tokens: 60 },
+    { kind: 'usage', turn: 2, attempt: 2, usage: { input_tokens: 30, output_tokens: 6 }, cumulative: { input_tokens: 60, output_tokens: 12 }, weighted_tokens: 120 },
+  ]);
+  assert.deepEqual(r.usage, events.at(-1).cumulative);
+  const serialized = JSON.stringify(events);
+  for (const marker of [key, secretMarker, thinking.thinking, thinking.signature, redactedThinking.data]) assert.ok(!serialized.includes(marker), 'usage events must not expose sensitive data');
+});
+
+const weight = usage => usage.input_tokens + 5 * usage.output_tokens;
+const admittedInput = 2153; // ceil(100 * 1.05) + 2048
+test('budget admission counts exact context and bounds every turn and max_tokens retry', async () => {
+  const { client, requests, counts } = fakeClient(
+    message(call('list_files', { path: '.' }), 'tool_use', { input_tokens: 1000, output_tokens: 100 }),
+    message([thinking], 'max_tokens', { input_tokens: 1000, output_tokens: 8192 }),
+    message(answer.content, 'end_turn', { input_tokens: 2000, output_tokens: 16000 }),
+  );
+  const events = [];
+  const r = await runAnthropic({ ...opts, client, effort: 'low', budgetTokens: 150000, onEvent: e => events.push(e) });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(requests.map(r => r.body.max_tokens), [8192, 8192, 16384]);
+  assert.equal(counts.length, 3);
+  for (let i = 0; i < requests.length; i++) {
+    const { max_tokens, ...context } = requests[i].body;
+    assert.deepEqual(counts[i].body, context);
+    assert.equal(counts[i].signal, requests[i].signal);
+  }
+  assert.deepEqual(requests[1].body.messages, requests[2].body.messages);
+  assert.deepEqual(r.usage, { input_tokens: 4000, output_tokens: 24292 });
+  assert.equal(weight(r.usage), 125460);
+  for (const e of events.filter(e => e.kind === 'usage')) assert.ok(e.weighted_tokens <= 150000);
+  const exact = fakeClient(answer);
+  assert.equal((await runAnthropic({ ...opts, client: exact.client, effort: 'high', budgetTokens: 7273 })).ok, true);
+  assert.equal(exact.requests[0].body.max_tokens, 1024);
+  assert.equal(exact.requests[0].method, 'create');
+  const noBudget = fakeClient(answer);
+  assert.equal((await runAnthropic({ ...opts, client: noBudget.client, effort: 'high' })).ok, true);
+  assert.equal(noBudget.counts.length, 0);
+  assert.equal(noBudget.requests[0].body.max_tokens, 32000);
+});
+
+test('max_tokens exhaustion at admitted ceiling refuses a retry with lower or equal cap', async () => {
+  for (const [budgetTokens, initialCap, retryCap, expectedCounts] of [[30000, 5569, null, 1], [80000, 8192, 6957, 2], [86173, 8192, 8192, 2]]) {
+    const { client, requests, counts } = fakeClient(message([thinking], 'max_tokens', { input_tokens: 2100, output_tokens: initialCap }), answer);
+    const r = await runAnthropic({ ...opts, client, effort: 'low', budgetTokens });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /orcamento_insuficiente/);
+    if (retryCap !== null) assert.match(r.error, new RegExp(`teto da retentativa ${retryCap} <= teto anterior ${initialCap}`));
+    assert.deepEqual(r.usage, { input_tokens: 2100, output_tokens: initialCap });
+    assert.ok(weight(r.usage) <= budgetTokens);
+    assert.deepEqual(requests.map(r => r.body.max_tokens), [initialCap]);
+    assert.equal(counts.length, expectedCounts);
+  }
+});
+
+test('orcamento_insuficiente refuses unsendable turns and returns partial usage', async () => {
+  for (const stopReason of ['tool_use', 'max_tokens', 'pause_turn']) {
+    const content = stopReason === 'tool_use' ? call('list_files', { path: '.' }) : [thinking];
+    const next = fakeClient(message(content, stopReason), answer);
+    const failed = await runAnthropic({ ...opts, client: next.client, budgetTokens: 7299 });
+    assert.equal(failed.ok, false);
+    assert.match(failed.error, /orcamento_insuficiente.*peso 27.*max_tokens 1023 < 1024/);
+    assert.deepEqual(failed.usage, { input_tokens: 12, output_tokens: 3 });
+    assert.equal(next.requests.length, 1);
+    assert.equal(next.counts.length, 2);
+  }
+  const noSaldo = fakeClient(answer);
+  const denied = await runAnthropic({ ...opts, client: noSaldo.client, budgetTokens: 7272 });
+  assert.match(denied.error, /orcamento_insuficiente/);
+  assert.deepEqual(denied.usage, { input_tokens: 0, output_tokens: 0 });
+  assert.equal(noSaldo.requests.length, 0);
+  for (const budgetTokens of [0, -1, 1.5, Infinity, '40', null]) {
+    const invalid = fakeClient();
+    const failed = await runAnthropic({ ...opts, client: invalid.client, budgetTokens });
+    assert.match(failed.error, /positive safe integer/);
+    assert.equal(invalid.requests.length, 0);
+  }
+});
+
+test('estimativa_divergente reports actual usage and stops even on the final answer', async () => {
+  for (const stopReason of ['tool_use', 'end_turn', 'max_tokens']) {
+    const content = stopReason === 'tool_use' ? call('list_files', { path: '.' }) : answer.content;
+    const next = fakeClient(message(content, stopReason, { input_tokens: admittedInput + 1, output_tokens: 3 }), answer);
+    const events = [];
+    const r = await runAnthropic({ ...opts, client: next.client, budgetTokens: 20000, onEvent: e => events.push(e) });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /estimativa_divergente.*2154.*2153/);
+    assert.deepEqual(r.usage, { input_tokens: 2154, output_tokens: 3 });
+    assert.equal(next.requests.length, 1);
+    assert.deepEqual(events.map(e => e.kind), ['usage', 'estimativa_divergente']);
+  }
+  const impossible = fakeClient(message(answer.content, 'end_turn', { input_tokens: 8000, output_tokens: 1 }));
+  const r = await runAnthropic({ ...opts, client: impossible.client, budgetTokens: 7273 });
+  assert.match(r.error, /estimativa_divergente/);
+  assert.deepEqual(r.usage, { input_tokens: 8000, output_tokens: 1 });
+});
+
+test('input above countTokens but within entrada_adm continues without estimativa_divergente', async () => {
+  for (const effort of ['low', 'high']) {
+    // countTokens returns 100; the admission includes the margin and reserves 2153.
+    // Exercise both the interior of the margin and equality at the upper boundary.
+    const actualInputs = [101, admittedInput - 1, admittedInput];
+    const { client, requests, counts } = fakeClient(
+      message([thinking], 'pause_turn', { input_tokens: actualInputs[0], output_tokens: 3 }),
+      message([thinking], 'pause_turn', { input_tokens: actualInputs[1], output_tokens: 3 }),
+      message(answer.content, 'end_turn', { input_tokens: actualInputs[2], output_tokens: 3 }),
+    );
+    const events = [];
+    const r = await runAnthropic({ ...opts, client, effort, budgetTokens: 100000, onEvent: e => events.push(e) });
+    assert.equal(r.ok, true, r.error);
+    assert.equal(r.text, 'OK');
+    assert.equal(requests.length, 3);
+    assert.equal(counts.length, 3);
+    assert.ok(requests.every(r => r.method === (effort === 'low' ? 'create' : 'stream')));
+    assert.deepEqual(events.map(e => e.kind), ['usage', 'usage', 'usage']);
+    assert.deepEqual(events.map(e => e.usage.input_tokens), actualInputs);
+    assert.deepEqual(r.usage, { input_tokens: 4406, output_tokens: 9 });
+  }
+});
+
+test('budget debits network failure reservation before retry and readmits max_tokens retry', async () => {
+  const { client, requests, counts } = fakeClient(Error('synthetic network disconnect'), message([thinking], 'max_tokens', { input_tokens: 12, output_tokens: 8192 }), message(answer.content, 'end_turn', { input_tokens: 2000, output_tokens: 16000 }));
+  const events = [];
+  const r = await runAnthropic({ ...opts, client, budgetTokens: 180000, onEvent: e => events.push(e) });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(requests.map(r => r.body.max_tokens), [8192, 8192, 16384]);
+  assert.equal(counts.length, 3);
+  assert.deepEqual(events[0].usage, { input_tokens: admittedInput, output_tokens: 8192 });
+  assert.equal(events[0].estimated, true);
+  assert.deepEqual(r.usage, { input_tokens: 4165, output_tokens: 32384 });
+  assert.ok(weight(r.usage) <= 180000);
+  for (const e of events) assert.ok(e.weighted_tokens <= 180000);
+  const blocked = fakeClient(Error('synthetic network disconnect'), answer);
+  const failed = await runAnthropic({ ...opts, client: blocked.client, budgetTokens: 7273 });
+  assert.match(failed.error, /orcamento_insuficiente/);
+  assert.deepEqual(failed.usage, { input_tokens: admittedInput, output_tokens: 1024 });
+  assert.equal(weight(failed.usage), 7273);
+  assert.equal(blocked.requests.length, 1);
+  assert.equal(blocked.counts.length, 1);
+});
+
+test('stream activity resets idle but not the total deadline; stalled streams abort', async () => {
+  for (const active of [true, false]) {
+    let streamEvents = 0;
+    const client = { messages: { stream(body, { signal }) {
+      let listener;
+      return {
+        on(name, fn) { assert.equal(name, 'streamEvent'); listener = fn; return this; },
+        finalMessage() { return new Promise((resolve, reject) => {
+          const interval = active ? setInterval(() => { streamEvents++; listener(); }, 20) : null;
+          signal.addEventListener('abort', () => { clearInterval(interval); reject(Error('aborted')); }, { once: true });
+        }); },
+      };
+    } } };
+    const r = await runAnthropic({ ...opts, client, effort: 'high', idleMs: 150, timeoutMs: 400 });
+    assert.equal(r.ok, false);
+    assert.match(r.error, active ? /timed out after 400ms/ : /idle timeout after 150ms/);
+    if (active) assert.ok(streamEvents > 1);
+  }
+});
 
 test('answer, usage, effort and retry', async () => {
   let n = 0; const events = [];
-  await server((body, res) => { n++; assert.equal(body.output_config.effort, 'high'); if (n === 1) { res.writeHead(429, { 'retry-after': '0', 'content-type': 'application/json' }); res.end('{"error":{"message":"retry"}}'); } else reply(res, [{ type: 'text', text: 'OK' }]); }, async (baseURL) => {
+  await server((body, res) => { n++; assert.equal(body.output_config.effort, 'high'); assert.equal(body.max_tokens, 32000); assert.equal(body.stream, true); if (n === 1) { res.writeHead(429, { 'retry-after': '0', 'content-type': 'application/json' }); res.end('{"error":{"message":"retry"}}'); } else replyStream(res, 'OK'); }, async (baseURL) => {
     const r = await runAnthropic({ ...opts, effort: 'high', baseURL, onEvent: e => events.push(e) });
     assert.equal(r.text, 'OK'); assert.equal(n, 2); assert.deepEqual(r.usage, { input_tokens: 12, output_tokens: 3 });
   });
@@ -164,18 +525,107 @@ test('HOME roots are refused and symlinked HOME secrets stay blocked', async () 
 });
 
 test('CLI quiet suppresses usage on stderr while log retains it', async () => {
-  const cliHome = path.join(dir, 'quiet-home'); mkdirSync(cliHome); configFor(cliHome);
+  const cliHome = path.join(dir, 'quiet-home'); mkdirSync(cliHome); configFor(cliHome, [root], 20000);
   const cliKeyFile = path.join(dir, 'quiet-fake.key');
   const log = path.join(dir, 'quiet.log');
   writeFileSync(cliKeyFile, key, { mode: 0o600 });
   let requests = 0;
-  await server((body, res) => { requests++; reply(res, [{ type: 'text', text: 'OK' }]); }, async baseURL => {
+  await server((body, res) => { requests++; assert.equal(body.max_tokens, 20000); assert.equal(body.stream, true); replyStream(res, 'OK'); }, async baseURL => {
     const child = spawn(process.execPath, ['--import', preload, 'bin/crossmodel.mjs', '--quiet', '--model', 'haiku55', '--cwd', root, '--log', log, 'hello'], { env: { ...process.env, HOME: cliHome, CROSSMODEL_ANTHROPIC_KEY_FILE: cliKeyFile, ANTHROPIC_BASE_URL: 'http://127.0.0.1:1', FAKE_TEST_ENDPOINT: baseURL }, cwd: process.cwd() });
     let stdout = '', stderr = '';
     child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
     const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
     assert.equal(code, 0); assert.equal(requests, 1); assert.equal(stdout, 'OK'); assert.equal(stderr, '');
     assert.match(readFileSync(log, 'utf8'), /usage: 12 input tokens, 3 output tokens/);
+  });
+});
+
+test('CLI warns on stderr about max_tokens text truncation even in quiet mode', async () => {
+  const cliHome = path.join(dir, 'truncation-home'); mkdirSync(cliHome); configFor(cliHome);
+  const cliKeyFile = path.join(dir, 'truncation-fake.key');
+  const log = path.join(dir, 'truncation.log');
+  writeFileSync(cliKeyFile, key, { mode: 0o600 });
+  let requests = 0;
+  await server((body, res) => { requests++; reply(res, answer.content, 'max_tokens'); }, async baseURL => {
+    const child = spawn(process.execPath, ['--import', preload, 'bin/crossmodel.mjs', '--quiet', '--model', 'haiku55', '--cwd', root, '--log', log, 'hello'], { env: { ...process.env, HOME: cliHome, CROSSMODEL_ANTHROPIC_KEY_FILE: cliKeyFile, FAKE_TEST_ENDPOINT: baseURL }, cwd: process.cwd() });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
+    const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
+    assert.equal(code, 0); assert.equal(requests, 1); assert.equal(stdout, 'OK');
+    assert.match(stderr, /saída cortada por max_tokens/);
+    assert.match(readFileSync(log, 'utf8'), /saída cortada por max_tokens/);
+  });
+});
+
+test('injected client is ignored by production runAnthropic and public callModel', async () => {
+  const cliHome = path.join(dir, 'injection-home'); mkdirSync(cliHome); configFor(cliHome);
+  const cliKeyFile = path.join(dir, 'injection-fake.key');
+  writeFileSync(cliKeyFile, key, { mode: 0o600 });
+  const injected = fakeClient(message([{ type: 'text', text: 'injected result' }]));
+  let requests = 0;
+  await server((body, res) => { requests++; reply(res, answer.content); }, async baseURL => {
+    const direct = await runAnthropicProduction({ ...opts, client: injected.client, baseURL });
+    assert.equal(direct.text, 'OK', direct.error);
+    assert.equal(injected.requests.length, 0);
+    const source = `import { callModel } from './lib/providers.mjs';
+      const r = await callModel('haiku55', 'hello', {cwd: process.env.FAKE_TEST_CWD, client: {messages: {create: async () => ({content: [{type: 'text', text: 'injected result'}], stop_reason: 'end_turn'})}}});
+      process.stdout.write(JSON.stringify({ok: r.ok, text: r.text}));`;
+    const child = spawn(process.execPath, ['--import', preload, '--input-type=module', '-e', source], { env: { ...process.env, HOME: cliHome, CROSSMODEL_ANTHROPIC_KEY_FILE: cliKeyFile, FAKE_TEST_ENDPOINT: baseURL, FAKE_TEST_CWD: root }, cwd: process.cwd() });
+    let stdout = '';
+    child.stdout.on('data', c => stdout += c);
+    const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
+    assert.equal(code, 0);
+    assert.deepEqual(JSON.parse(stdout), { ok: true, text: 'OK' });
+    assert.equal(requests, 2);
+  });
+});
+
+test('CLI budget stops the SDK and reports partial usage on stderr and in the log', async () => {
+  const cliHome = path.join(dir, 'budget-home'); mkdirSync(cliHome); configFor(cliHome);
+  const cliKeyFile = path.join(dir, 'budget-fake.key');
+  const log = path.join(dir, 'budget.log');
+  writeFileSync(cliKeyFile, key, { mode: 0o600 });
+  let requests = 0, counts = 0;
+  await server((body, res, req) => {
+    if (req.url.endsWith('/count_tokens')) { counts++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ input_tokens: 100 })); return; }
+    requests++;
+    if (requests === 1) { assert.equal(body.max_tokens, 1029); reply(res, call('list_files', { path: '.' }), 'tool_use'); }
+    else reply(res, [{ type: 'text', text: 'unexpected continuation' }]);
+  }, async baseURL => {
+    const child = spawn(process.execPath, ['--import', preload, 'bin/crossmodel.mjs', '--model', 'haiku55', '--cwd', root, '--log', log, '--budget-tokens', '7299', 'hello'], { env: { ...process.env, HOME: cliHome, CROSSMODEL_ANTHROPIC_KEY_FILE: cliKeyFile, FAKE_TEST_ENDPOINT: baseURL }, cwd: process.cwd() });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', c => stdout += c); child.stderr.on('data', c => stderr += c);
+    const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
+    assert.equal(code, 2); assert.equal(requests, 1); assert.equal(counts, 2); assert.equal(stdout, '');
+    assert.match(stderr, /orcamento_insuficiente.*--budget-tokens 7299.*peso 27/);
+    assert.match(stderr, /turn 1 attempt 1: 12 input tokens, 3 output tokens/);
+    assert.match(stderr, /crossmodel: usage: 12 input tokens, 3 output tokens/);
+    const logged = readFileSync(log, 'utf8');
+    assert.match(logged, /turn 1 attempt 1: 12 input tokens, 3 output tokens/);
+    assert.match(logged, /crossmodel: usage: 12 input tokens, 3 output tokens/);
+    assert.ok(!`${stdout}${stderr}${logged}`.includes(key));
+  });
+  for (const [alias, value, pattern] of [['haiku55', '1.5', /positive safe integer/], ['luna', '26', /no token budget control/]]) {
+    const result = spawnSync(process.execPath, ['bin/crossmodel.mjs', '--model', alias, '--cwd', root, '--budget-tokens', value, 'hello'], { env: { ...process.env, HOME: cliHome, CROSSMODEL_ANTHROPIC_KEY_FILE: cliKeyFile }, cwd: process.cwd(), encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, pattern);
+  }
+});
+
+test('SDK transport with budget never retries underneath admission after a disconnect', async () => {
+  let requests = 0, counts = 0;
+  await server((body, res, req) => {
+    if (req.url.endsWith('/count_tokens')) { counts++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ input_tokens: 100 })); return; }
+    requests++;
+    if (requests === 1) { assert.equal(body.max_tokens, 1024); res.destroy(); }
+    else reply(res, answer.content);
+  }, async baseURL => {
+    const r = await runAnthropic({ ...opts, baseURL, budgetTokens: 7273 });
+    assert.equal(requests, 1, 'SDK must not transmit an automatic retry');
+    assert.equal(counts, 1, 'no count request when the debit has exhausted the balance');
+    assert.equal(r.ok, false);
+    assert.match(r.error, /orcamento_insuficiente/);
+    assert.deepEqual(r.usage, { input_tokens: 2153, output_tokens: 1024 });
   });
 });
 
@@ -330,7 +780,7 @@ test('input token budget aborts before the next request', async () => {
   writeFileSync(path.join(repo, 'ok.txt'), 'SAFE'); execFileSync('git', ['-C', repo, 'add', '--', 'ok.txt']); fixtureHead(repo);
   let requests = 0;
   await server((body, res) => { requests++; res.writeHead(200, { 'content-type':'application/json' }); res.end(JSON.stringify({ id:'msg', type:'message', role:'assistant', model:opts.model, content:call('read_file', { path:'ok.txt' }), stop_reason:'tool_use', usage:{ input_tokens: 600_000, output_tokens:1 } })); }, async baseURL => {
-    const r = await runAnthropic({ ...opts, cwd: repo, allowedRoots: [repo], baseURL }); assert.equal(r.ok, false); assert.match(r.error, /Input token limit.*1,000,000/, '1M input budget must stop the run'); assert.equal(requests, 2);
+    const r = await runAnthropic({ ...opts, cwd: repo, allowedRoots: [repo], baseURL }); assert.equal(r.ok, false); assert.match(r.error, /Input token limit.*1,000,000/, '1M input budget must stop the run'); assert.equal(requests, 2); assert.deepEqual(r.usage, { input_tokens: 1_200_000, output_tokens: 2 });
   });
 });
 

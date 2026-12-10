@@ -85,6 +85,11 @@ describe('capabilityError', () => {
     assertRefusal(capabilityError('cgrok', { effort: 'high' }), /--effort|effort/);
   });
 
+  it('refuses a token budget on providers without SDK accounting, or an invalid budget', () => {
+    assertRefusal(capabilityError('luna', { budgetTokens: 100 }), /--budget-tokens/);
+    assertRefusal(capabilityError('haiku55', { budgetTokens: 0 }), /positive safe integer/);
+  });
+
   it('refuses --network on a provider without supportsNetwork', () => {
     assertRefusal(capabilityError('cgrok', { network: true, write: true, cwd: '/tmp/work' }), /--network|network/);
   });

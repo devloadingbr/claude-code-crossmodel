@@ -11,7 +11,7 @@
     "gem":   { "provider": "gemini", "model": "gemini-2.5-pro" }
   },
 
-  "_comment_anthropic_sdk": "allowedRoots replaces the default ~/projetos and /mnt/hd-dev/worktrees; each root must already exist and cannot be HOME or an ancestor of HOME. Use absolute paths or ~/ paths.",
+  "_comment_anthropic_sdk": "allowedRoots replaces the default ~/projetos and /mnt/hd-dev/worktrees; each root must already exist and cannot be HOME or an ancestor of HOME. Use absolute paths or ~/ paths. Optional maxTokens (integer 1-64000) overrides the initial output ceiling selected by effort.",
   "providers": { "anthropic-sdk": { "allowedRoots": ["~/projetos", "/mnt/hd-dev/worktrees"] } },
 
   "_comment_providers": "Adding a NEW provider needs an args() builder, which JSON cannot express — it belongs in bench/providers.mjs as a pull request. Built in: codex, grok, cursor, opencode, gemini, ollama, claude.",
