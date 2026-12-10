@@ -1040,6 +1040,11 @@ if (!has('quiet')) {
   }
   if (write) console.error('crossmodel: review the diff and commit yourself — the model did neither.');
 }
+if (r.usage) {
+  const usage = `crossmodel: usage: ${r.usage.input_tokens} input tokens, ${r.usage.output_tokens} output tokens`;
+  if (!has('quiet')) console.error(usage);
+  if (logPath) { try { appendFileSync(logPath, `${usage}\n`); } catch { /* best-effort */ } }
+}
 if (logPath) { try { appendFileSync(logPath, `\n${r.text}\n`); } catch { /* best-effort */ } }
 process.stdout.write(r.text);
 

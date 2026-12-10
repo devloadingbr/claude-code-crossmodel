@@ -9,6 +9,7 @@ import {
   AGY_WRAPPER,
   BUILTIN_MODELS,
   BUILTIN_PROVIDERS,
+  MODELS,
   CONFIG_NAMES,
   capabilityError,
   extractJSON,
@@ -100,20 +101,26 @@ describe('capabilityError', () => {
 describe('BUILTIN_MODELS / BUILTIN_PROVIDERS', () => {
   // The merged MODELS/PROVIDERS tables absorb $HOME config; the builtins are the
   // HOME-independent contract this file can actually pin down.
-  it('every model points at a provider that exists, and every provider has a bin and an args function', () => {
+  it('every model has a provider, CLI providers have a bin and args, and the SDK is read-only', () => {
     for (const [alias, entry] of Object.entries(BUILTIN_MODELS)) {
       assert.ok(entry && entry.provider, `${alias} has no provider`);
       assert.ok(BUILTIN_PROVIDERS[entry.provider], `${alias} points at missing provider "${entry.provider}"`);
     }
+    assert.equal(BUILTIN_PROVIDERS['anthropic-sdk'].kind, 'sdk');
+    assert.equal(BUILTIN_PROVIDERS['anthropic-sdk'].supportsWrite, false);
     for (const [name, p] of Object.entries(BUILTIN_PROVIDERS)) {
+      if (p.kind === 'sdk') continue;
       assert.equal(typeof p.bin, 'string', `${name}.bin`);
       assert.ok(p.bin.length > 0, `${name}.bin empty`);
       assert.equal(typeof p.args, 'function', `${name}.args`);
     }
   });
 
-  it('each provider args() builder produces an array of strings with no undefined and no null', () => {
+  it('each CLI provider args() builder produces an array of strings with no undefined and no null', () => {
+    assert.equal(BUILTIN_PROVIDERS['anthropic-sdk'].kind, 'sdk');
+    assert.equal(BUILTIN_PROVIDERS['anthropic-sdk'].supportsWrite, false);
     for (const [name, p] of Object.entries(BUILTIN_PROVIDERS)) {
+      if (p.kind === 'sdk') continue;
       const args = p.args(CTX);
       assert.ok(Array.isArray(args), `${name}.args() is not an array`);
       for (let i = 0; i < args.length; i++) {
@@ -242,14 +249,17 @@ describe('claude args', () => {
 
   it('lists only the current Anthropic models, preserving the distinct paid Haiku alias', () => {
     const anthropic = Object.fromEntries(Object.entries(BUILTIN_MODELS)
-      .filter(([, def]) => def.provider === 'claude' || def.provider === 'claude-api'));
+      .filter(([, def]) => def.provider === 'claude' || def.provider === 'claude-api' || def.provider === 'anthropic-sdk'));
     assert.deepEqual(anthropic, {
       opus: { provider: 'claude', model: 'claude-opus-5-5' },
       sonnet: { provider: 'claude', model: 'claude-sonnet-5-5' },
       haiku: { provider: 'claude', model: 'claude-haiku-5-5' },
       fable: { provider: 'claude', model: 'claude-fable-5-2' },
-      haiku55: { provider: 'claude-api', model: 'claude-haiku-5-5' },
+      haiku55: { provider: 'anthropic-sdk', model: 'claude-haiku-5-5' },
     });
+    assert.equal(BUILTIN_PROVIDERS['claude-api'].kind, 'cli');
+    assert.equal(BUILTIN_PROVIDERS['claude-api'].bin, 'claude');
+    assert.equal(BUILTIN_PROVIDERS['claude-api'].supportsWrite, false);
     for (const alias of ['opus', 'sonnet', 'haiku', 'fable']) {
       const model = anthropic[alias].model;
       const args = claude.args({ ...CTX, cwd: undefined, write: false, prompt: 'PROMPT', model });
@@ -301,7 +311,10 @@ describe('claude-api (API key, read-only)', () => {
   const api = BUILTIN_PROVIDERS['claude-api'];
 
   it('haiku55 is Haiku 5.5 on the API-key provider', () => {
-    assert.deepEqual(BUILTIN_MODELS.haiku55, { provider: 'claude-api', model: 'claude-haiku-5-5' });
+    assert.deepEqual(BUILTIN_MODELS.haiku55, { provider: 'anthropic-sdk', model: 'claude-haiku-5-5' });
+    assert.equal(api.kind, 'cli');
+    assert.equal(api.bin, 'claude');
+    assert.equal(api.supportsWrite, false);
   });
 
   it('authenticates only through the apiKeyHelper and never carries the key itself', () => {
@@ -326,7 +339,11 @@ describe('claude-api (API key, read-only)', () => {
   });
 
   it('refuses --write', () => {
-    assert.match(capabilityError('haiku55', { cwd: '/tmp/work', write: true }), /write/);
+    const alias = '__test_claude_api_write__';
+    assert.equal(MODELS[alias], undefined);
+    MODELS[alias] = { provider: 'claude-api', model: 'test-model' };
+    try { assert.match(capabilityError(alias, { cwd: '/tmp/work', write: true }), /write/); }
+    finally { delete MODELS[alias]; }
   });
 
   it('refuses before spawn when the key file is missing or not private', () => {
@@ -335,12 +352,12 @@ describe('claude-api (API key, read-only)', () => {
     const prev = process.env.CROSSMODEL_ANTHROPIC_KEY_FILE;
     process.env.CROSSMODEL_ANTHROPIC_KEY_FILE = file;
     try {
-      assert.match(capabilityError('haiku55', { cwd: '/tmp/work' }), /no Anthropic API key file/);
+      assert.match(api.preflight(), /no Anthropic API key file/);
       writeFileSync(file, 'x');
       chmodSync(file, 0o644);
-      assert.match(capabilityError('haiku55', { cwd: '/tmp/work' }), /chmod 600/);
+      assert.match(api.preflight(), /chmod 600/);
       chmodSync(file, 0o600);
-      assert.equal(capabilityError('haiku55', { cwd: '/tmp/work' }), null);
+      assert.equal(api.preflight(), null);
     } finally {
       if (prev === undefined) delete process.env.CROSSMODEL_ANTHROPIC_KEY_FILE;
       else process.env.CROSSMODEL_ANTHROPIC_KEY_FILE = prev;

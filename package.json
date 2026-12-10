@@ -29,5 +29,8 @@
     "crossmodel.config.example.json",
     "README.md",
     "LICENSE"
-  ]
+  ],
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.19.0"
+  }
 }

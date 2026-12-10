@@ -614,7 +614,9 @@ file, not next to `lib/providers.mjs`.
 }
 ```
 
-**A new provider** needs an `args()` builder — how to turn `(model, prompt, cwd, write)`
+The `anthropic-sdk` provider calls the Messages API using the official Anthropic SDK (the requested exception to the dependency-free CLI design). `haiku55` uses it read-only with `read_file`, `grep` and `list_files` confined to the working directory. It reads the private key file used by `claude-api`, supports `--effort` and rejects `--write`. Its working directory must be under an existing allowed root (defaults: `~/projetos` and `/mnt/hd-dev/worktrees`), and must not be HOME or an ancestor of HOME, including through symlinks. Set `providers.anthropic-sdk.allowedRoots` in the crossmodel configuration to replace the defaults; roots must exist and cannot be HOME or its ancestor. File reads, searches and listings use only committed HEAD content; worktree and index edits are invisible. Files outside HEAD, files with multiple hard links, binary content, and content matching known secret patterns are refused. Git metadata with hard-linked files or non-empty alternates is refused; local clones that hard-link objects can be repaired with `git repack -a -d`. Encoded secrets such as base64 and passwords embedded in URLs are an accepted residual risk. The total deadline defaults to 30 minutes; set `--timeout` to change it; the tool loop stops after 40 requests, eight tool calls per turn, or 512 KiB of tool results. Where `/proc/self/fd` exists, opened files are checked against it; on systems without procfs, realpath and no-follow checks remain, but a concurrent directory replacement cannot be verified through the open file descriptor.
+
+**A new CLI provider** needs an `args()` builder — how to turn `(model, prompt, cwd, write)`
 into that CLI's argument list — which JSON can't express. It belongs in
 `lib/providers.mjs` as a pull request. It is about ten lines; see `codex` for the shape,
 including how a sandbox flag maps to `write`.

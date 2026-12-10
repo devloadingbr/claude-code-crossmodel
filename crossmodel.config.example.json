@@ -4,11 +4,15 @@
   "models": {
     "_comment_models": "Aliases are what you type in --model and in routing.json. Keep them short — you will type them constantly.",
 
+    "haiku55": { "provider": "anthropic-sdk", "model": "claude-haiku-5-5" },
     "fast":  { "provider": "codex",  "model": "gpt-5.6-luna" },
     "smart": { "provider": "codex",  "model": "gpt-5.6-sol" },
     "local": { "provider": "ollama", "model": "qwen2.5-coder" },
     "gem":   { "provider": "gemini", "model": "gemini-2.5-pro" }
   },
+
+  "_comment_anthropic_sdk": "allowedRoots replaces the default ~/projetos and /mnt/hd-dev/worktrees; each root must already exist and cannot be HOME or an ancestor of HOME. Use absolute paths or ~/ paths.",
+  "providers": { "anthropic-sdk": { "allowedRoots": ["~/projetos", "/mnt/hd-dev/worktrees"] } },
 
   "_comment_providers": "Adding a NEW provider needs an args() builder, which JSON cannot express — it belongs in bench/providers.mjs as a pull request. Built in: codex, grok, cursor, opencode, gemini, ollama, claude.",
 
