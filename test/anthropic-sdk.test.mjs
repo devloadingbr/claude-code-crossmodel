@@ -2,7 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import Anthropic from '@anthropic-ai/sdk';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, linkSync, renameSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, linkSync, renameSync, existsSync, readFileSync, readdirSync, rmSync, openSync, closeSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -524,13 +524,13 @@ test('budget debits network failure reservation before retry and readmits max_to
   assert.equal(counts.length, 3);
   assert.deepEqual(events[0].usage, tokenUsage(0, 8192, admittedInput));
   assert.equal(events[0].estimated, true);
-  assert.deepEqual(r.usage, tokenUsage(2012, 32384, admittedInput));
+  assert.deepEqual(r.usage, { ...tokenUsage(2012, 32384, admittedInput), estimated: true });
   assert.ok(weight(r.usage) <= 180000);
   for (const e of events) assert.ok(e.weighted_tokens <= 180000);
   const blocked = fakeClient(Error('synthetic network disconnect'), answer);
   const failed = await runAnthropic({ ...opts, client: blocked.client, budgetTokens: 7812 });
   assert.match(failed.error, /orcamento_insuficiente/);
-  assert.deepEqual(failed.usage, tokenUsage(0, 1024, admittedInput));
+  assert.deepEqual(failed.usage, { ...tokenUsage(0, 1024, admittedInput), estimated: true });
   assert.equal(weight(failed.usage), 7811.25);
   assert.equal(blocked.requests.length, 1);
   assert.equal(blocked.counts.length, 1);
@@ -852,6 +852,57 @@ test('HOME roots are refused and symlinked HOME secrets stay blocked', async () 
   } finally { if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; }
 });
 
+// Run the real CLI and SDK with a synthetic fetch implementation; no socket
+// or Anthropic account is needed, and every unexpected URL is rejected.
+async function verifyCliUsageSummaries(baseDir, cwd, diagnostic = () => {}) {
+  const cases = [
+    ['absent cache', { input_tokens: 12, output_tokens: 3 }, '12 input tokens, 3 output tokens'],
+    ['zero cache', tokenUsage(12, 3), '12 input tokens, 3 output tokens'],
+    ['null cache', { input_tokens: 12, output_tokens: 3, cache_creation_input_tokens: null, cache_read_input_tokens: null }, '12 input tokens, 3 output tokens'],
+    ['cache creation only', { input_tokens: 12, output_tokens: 3, cache_creation_input_tokens: 3 }, '12 input tokens, 3 cache creation tokens, 0 cache read tokens, 3 output tokens; weighted 30.75'],
+    ['cache read only', { input_tokens: 12, output_tokens: 3, cache_read_input_tokens: 1 }, '12 input tokens, 0 cache creation tokens, 1 cache read tokens, 3 output tokens; weighted 27.1'],
+    ['both cache counters', tokenUsage(76, 123, 1234, 3_500_000), '76 input tokens, 1234 cache creation tokens, 3500000 cache read tokens, 123 output tokens; weighted 352233.5'],
+    ['estimated debit', null, '0 input tokens, 2153 cache creation tokens, 0 cache read tokens, 1024 output tokens; weighted 7811.25 [estimated debit]'],
+  ];
+  for (const [label, usage, expectedSuffix] of cases) {
+    const caseDir = path.join(baseDir, label.replaceAll(' ', '-'));
+    mkdirSync(caseDir);
+    const home = path.join(caseDir, 'home'); mkdirSync(home); configFor(home, [cwd]);
+    const fakeKey = path.join(caseDir, 'fake.key'); writeFileSync(fakeKey, key, { mode: 0o600 });
+    const fakeFetch = path.join(caseDir, 'fetch.mjs');
+    const log = path.join(caseDir, 'usage.log');
+    const response = sseEvents(answer.content, 'end_turn', usage ?? undefined).map(encodeSSE).join('');
+    writeFileSync(fakeFetch, `globalThis.fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+      if (url.origin !== 'https://api.anthropic.com') throw Error('unexpected origin');
+      if (url.pathname === '/v1/messages/count_tokens' && ${usage === null}) return new Response(JSON.stringify({input_tokens:100}), {headers:{'content-type':'application/json'}});
+      if (url.pathname !== '/v1/messages') throw Error('unexpected path');
+      if (${usage === null}) throw new TypeError('synthetic transport disconnect');
+      return new Response(${JSON.stringify(response)}, {headers:{'content-type':'text/event-stream'}});
+    };`);
+    const stdoutPath = path.join(caseDir, 'stdout.txt'), stderrPath = path.join(caseDir, 'stderr.txt');
+    const stdoutFd = openSync(stdoutPath, 'w'), stderrFd = openSync(stderrPath, 'w');
+    let child;
+    try {
+      child = spawn(process.execPath, ['--import', fakeFetch, 'bin/crossmodel.mjs', '--model', 'haiku55', '--cwd', cwd, '--log', log, ...(usage === null ? ['--budget-tokens', '7812'] : []), 'hello'], { cwd: process.cwd(), env: { ...process.env, HOME: home, CROSSMODEL_ANTHROPIC_KEY_FILE: fakeKey }, stdio: ['ignore', stdoutFd, stderrFd] });
+    } finally { closeSync(stdoutFd); closeSync(stderrFd); }
+    const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('close', resolve); });
+    const stdout = readFileSync(stdoutPath, 'utf8'), stderr = readFileSync(stderrPath, 'utf8');
+    assert.equal(code, usage === null ? 2 : 0, stderr);
+    assert.equal(stdout, usage === null ? '' : 'OK');
+    const summary = 'crossmodel: usage: ' + expectedSuffix;
+    const summaries = text => text.split('\n').filter(line => line.startsWith('crossmodel: usage: '));
+    assert.deepEqual(summaries(stderr), [summary], label);
+    assert.deepEqual(summaries(readFileSync(log, 'utf8')), [summary], label);
+    diagnostic(`${label}: ${summary}`);
+  }
+}
+
+test('CLI final usage includes nonzero cache counters and estimated debit, preserving no-cache summary', async t => {
+  const base = path.join(dir, 'cli-usage-summary'); mkdirSync(base);
+  await verifyCliUsageSummaries(base, root, text => t.diagnostic(text));
+});
+
 test('CLI quiet suppresses usage on stderr while log retains it', async () => {
   const cliHome = path.join(dir, 'quiet-home'); mkdirSync(cliHome); configFor(cliHome, [root], 20000);
   const cliKeyFile = path.join(dir, 'quiet-fake.key');
@@ -953,7 +1004,7 @@ test('SDK transport with budget never retries underneath admission after a disco
     assert.equal(counts, 1, 'no count request when the debit has exhausted the balance');
     assert.equal(r.ok, false);
     assert.match(r.error, /orcamento_insuficiente/);
-    assert.deepEqual(r.usage, tokenUsage(0, 1024, admittedInput));
+    assert.deepEqual(r.usage, { ...tokenUsage(0, 1024, admittedInput), estimated: true });
   });
 });
 

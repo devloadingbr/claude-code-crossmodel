@@ -1011,7 +1011,14 @@ clearInterval(heartbeat);
 
 const reportUsage = () => {
   if (!r.usage) return;
-  const usage = `crossmodel: usage: ${r.usage.input_tokens} input tokens, ${r.usage.output_tokens} output tokens`;
+  const { input_tokens: input, output_tokens: output } = r.usage;
+  const creation = r.usage.cache_creation_input_tokens ?? 0;
+  const read = r.usage.cache_read_input_tokens ?? 0;
+  const cached = creation !== 0 || read !== 0;
+  const weighted = (20 * input + 25 * creation + 2 * read + 100 * output) / 20;
+  const usage = cached
+    ? `crossmodel: usage: ${input} input tokens, ${creation} cache creation tokens, ${read} cache read tokens, ${output} output tokens; weighted ${weighted}${r.usage.estimated ? ' [estimated debit]' : ''}`
+    : `crossmodel: usage: ${input} input tokens, ${output} output tokens`;
   if (!has('quiet')) console.error(usage);
   if (logPath) { try { appendFileSync(logPath, `${usage}\n`); } catch { /* best-effort */ } }
 };
