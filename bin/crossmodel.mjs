@@ -46,8 +46,8 @@ if (argv[0] === 'mesa') {
 // REFUSED rather than skipped — see the check further down. Adding a flag means adding it
 // here, which is the point: a flag the parser does not know about is a flag that silently
 // does nothing.
-const VALUE_FLAGS = new Set(['model', 'role', 'file', 'timeout', 'idle-timeout', 'budget-tokens', 'schema', 'cwd', 'effort', 'resume', 'worktree', 'log', 'link', 'prefer', 'fallback', 'second-opinion', 'until']);
-const BOOL_FLAGS = new Set(['write', 'network', 'quiet', 'no-stream', 'list', 'help', 'version', 'json', 'dry-run', 'no-enforce']);
+const VALUE_FLAGS = new Set(['model', 'role', 'file', 'timeout', 'idle-timeout', 'budget-tokens', 'goal-budget', 'schema', 'cwd', 'effort', 'resume', 'worktree', 'log', 'link', 'prefer', 'fallback', 'second-opinion', 'until']);
+const BOOL_FLAGS = new Set(['write', 'network', 'goal', 'quiet', 'no-stream', 'list', 'help', 'version', 'json', 'dry-run', 'no-enforce']);
 
 const flag = (name, fallback = null) => {
   const i = argv.indexOf(`--${name}`);
@@ -64,6 +64,23 @@ const flag = (name, fallback = null) => {
   return v;
 };
 const has = (name) => argv.includes(`--${name}`);
+
+const SUBCOMMANDS = ['mode', 'usage', 'teach', 'install', 'role', 'enxame', 'mesa'];
+
+// These settings are otherwise consumed by unrelated subcommands, or silently
+// ignored by a normal model call. A request for a goal must never be downgraded
+// into an ordinary call, saver-mode setting, or misleading dry run.
+if (has('goal') || has('goal-budget')) {
+  const incompatible = ['fallback', 'second-opinion', 'dry-run'].find(has);
+  if (incompatible) {
+    console.error(`crossmodel: --${incompatible} is not supported with --goal or --goal-budget.`);
+    process.exit(1);
+  }
+  if (SUBCOMMANDS.includes(argv[0])) {
+    console.error(`crossmodel: --goal and --goal-budget are only supported for model calls, not the "${argv[0]}" subcommand.`);
+    process.exit(1);
+  }
+}
 
 // The installed plugin lives under a versioned path and a shim usually picks the newest
 // one, so "which build am I actually running" is a real question with a confusing answer.
@@ -492,6 +509,12 @@ Options:
                      instead of redirecting stderr, which silences the live view.
   --effort <level>   reasoning effort, provider vocabulary (codex: minimal|low|medium|
                      high|xhigh). Omit for the provider default.
+  --goal             codex only: run a real persistent goal; the prompt is the objective.
+  --goal-budget N    codex only: positive integer goal token budget (requires --goal).
+                     Goal lifecycle evidence goes to stderr even with --quiet/--no-stream.
+                     --schema, --fallback, --second-opinion and --dry-run are refused.
+                     No default timeout or idle watchdog (opt in as with exec).
+                     --resume refuses to replace an existing non-active goal.
   --budget-tokens N  anthropic-sdk only: admit each request against cumulative input
                      + 5 × output tokens (positive integer), reserving estimated input
                      and limiting output. Refuse requests with fewer than 1024 output tokens.
@@ -566,7 +589,6 @@ if (has('list')) {
 // `crossmodel moed status` would have sent "moed status" to a model and billed a real
 // call for a typo. Reported from the field: `crossmodel teach` on an older build answered
 // "--model is required", which explains nothing.
-const SUBCOMMANDS = ['mode', 'usage', 'teach', 'install', 'role', 'enxame', 'mesa'];
 const first = argv[0];
 if (first && !first.startsWith('--') && !flag('model') && /^[a-z][a-z-]*$/.test(first)) {
   console.error(`crossmodel: "${first}" is not a subcommand of this build (${VERSION}).`);
@@ -754,6 +776,9 @@ if (idleRaw !== null && idleRaw !== undefined) {
 
 const budgetRaw = flag('budget-tokens');
 const budgetTokens = budgetRaw === null ? undefined : Number(budgetRaw);
+const goal = has('goal');
+const goalBudgetRaw = flag('goal-budget');
+const goalBudget = goalBudgetRaw === null ? undefined : Number(goalBudgetRaw);
 
 // ── --worktree: make the recommended path the easy path ──────────────────────────────
 // The README has always said "point --write at an isolated git worktree". Saying it is not
@@ -774,6 +799,9 @@ const budgetTokens = budgetRaw === null ? undefined : Number(budgetRaw);
     cwd: cwd ?? flag('worktree') ?? undefined,
     effort: flag('effort') ?? undefined,
     budgetTokens,
+    goal,
+    goalBudget,
+    schemaPath: flag('schema') ?? undefined,
     network: has('network'),
     resume: flag('resume') ?? undefined,
   });
@@ -930,9 +958,14 @@ const heartbeat = setInterval(() => {
 }, HEARTBEAT_MS);
 heartbeat.unref?.(); // never keep the process alive just to tick
 
-const onEvent = streaming
+const onEvent = (streaming || goal)
   ? (e) => {
       lastEventAt = Date.now();
+      if (e.kind === 'goal') {
+        console.error(e.text);
+        if (logPath) { try { appendFileSync(logPath, `${e.text}\n`); } catch { /* best-effort */ } }
+        return;
+      }
       if (e.kind === 'edit') filesWritten++;
       if (e.kind === 'start') { say(`  ${since()} · session ${e.id ?? '?'}`); return; }
       const body = clip(e.text, e.kind === 'message' ? 200 : 140);
@@ -949,6 +982,7 @@ if (reportProgress || logPath) {
   const bits = [alias, effort ?? 'default effort', write ? 'write' : 'read-only', `network: ${network ? 'on' : 'off'}`];
   if (resume) bits.push(`resume: ${resume}`);
   if (budgetTokens !== undefined) bits.push(`token budget: ${budgetTokens}`);
+  if (goal) bits.push(`goal${goalBudget === undefined ? '' : ` budget: ${goalBudget}`}`);
   say(`crossmodel: ${bits.join(' · ')} in ${cwd ?? process.cwd()}`);
 }
 
@@ -966,6 +1000,8 @@ const r = await callModel(alias, prompt, {
   write,
   effort: effort ?? undefined,
   budgetTokens,
+  goal,
+  goalBudget,
   network,
   resume: resume ?? undefined,
   onEvent,

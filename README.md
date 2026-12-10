@@ -425,6 +425,38 @@ crossmodel --model luna --worktree /tmp/wt-feature --write --network \
 - `--effort <level>` picks reasoning effort in the provider's own vocabulary (codex:
   `minimal|low|medium|high|xhigh|max` — `max` sits above `xhigh`). A provider without the control **errors** instead of
   silently ignoring it — believing a run reasoned harder than it did is worse than an error.
+- `--goal` (Codex only, verified against codex-cli 0.173.0) makes the entire prompt,
+  including any `--file` contents, the objective of a real persistent Codex goal. It
+  opens the stdio app-server with the goals feature enabled and waits across automatic
+  continuation turns; it does not send a textual `/goal` command to `codex exec`.
+- `--goal-budget N` sets the goal's native token budget (positive safe integer; requires
+  `--goal`). Codex owns accounting and budget enforcement. Without this flag, the
+  server's default applies. Both flags reject non-Codex aliases. The wrapper prints
+  JSON lifecycle evidence to stderr (including thread ID, status, token budget and
+  tokens used) even under `--quiet` or `--no-stream`. The labels `codex.goal.created`
+  and `codex.goal.completed` are derived from verified app-server goal responses, not
+  raw telemetry. A paused, blocked or limited goal, protocol error, or unconfirmed goal
+  is a failed call (exit 2); no fallback to ordinary exec. `--schema` is refused with
+  `--goal` because automatic goal turns do not accept the per-turn output schema.
+  `--write`, `--cwd`, `--effort`, `--network` and timeouts work as usual. To resume an
+  already active goal with `--resume <id|last>`, repeat the original objective and,
+  if specified, its original budget (otherwise the existing budget is retained).
+  An active goal with a different objective or budget is refused before loading it.
+  An existing non-active goal (paused, blocked, budget/usage-limited or complete) is
+  never replaced or reactivated by `--resume`; start a new goal without `--resume`.
+  Resuming a thread with no goal still creates a goal on that thread.
+  Like ordinary exec, neither the hard timeout nor idle watchdog is enabled by default;
+  use `--timeout` or `--idle-timeout` for an unattended run that must terminate.
+  `--fallback`, `--second-opinion` and `--dry-run` are refused with either goal flag:
+  they are not goal execution options. A role that selects a non-Codex alias is refused.
+  No goal lifecycle event is emitted before the server confirms a goal.
+  Thread token usage is reported cumulatively, alongside the native goal token count.
+  stdout contains the completed assistant messages from all continuation turns, in order.
+
+  Read-only live check (requires a logged-in Codex with network access):
+  ```sh
+  crossmodel --model luna --goal --goal-budget 20000 --cwd . "Read README.md and answer with its title; do not edit any file."
+  ```
 - `--budget-tokens N` (anthropic-sdk only) admits each generation against the positive integer `N` using accumulated input tokens plus five times output tokens. Before every attempt, `countTokens` estimates the exact request context: reserve `ceil(input_tokens × 1.05) + 2048` for input, then cap output at the lesser of the effort ceiling (or the configured `providers.anthropic-sdk.maxTokens` override) and `floor((N − accumulated weight − reserved input) / 5)`. If the cap is below 1,024, stop with `orcamento_insuficiente` without sending a generation. A `max_tokens` retry under a budget also requires a strictly higher admitted output ceiling than the preceding failed attempt. Other providers refuse the option rather than silently ignore it.
 - `--worktree <dir>` creates an isolated git worktree and uses it as `--cwd`. An existing
   path is reused only after it is **verified to be a linked worktree** — an ordinary
