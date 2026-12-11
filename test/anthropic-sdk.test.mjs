@@ -735,6 +735,9 @@ test('read_file allows key prefix documentation and the content guard source', a
   const docs = 'Key prefixes: sk-ant-, sk-proj-, sk-svcacct-, sk-, AKIA, ASIA, rk_live_, sk_live_, AIza, glpat-, npm_, xoxa-, xoxb-, xoxe-, xoxo-, xoxp-, xoxr-, xoxs-, xapp-, ghp_, gho_, ghu_, ghs_, ghr_, hf_, github_pat_\n';
   const source = readFileSync(new URL('../lib/anthropic-sdk.mjs', import.meta.url), 'utf8');
   const files = { 'key-prefixes.txt': docs, 'anthropic-sdk.mjs': source };
+  // Negative control: the pre-fix bare-prefix guard must refuse these fixtures, so this test discriminates.
+  const OLD_PREFIX_GUARD = /sk-ant-|sk-proj-|sk-svcacct-|(?<![A-Za-z0-9])sk-|AKIA|ASIA|[sr]k_live_|AIza|glpat-|xox[abeoprs]-|xapp-|(?<![A-Za-z0-9])gh[pousr]_|(?<![A-Za-z0-9])hf_|github_pat_/;
+  assert.ok(OLD_PREFIX_GUARD.test(docs) && OLD_PREFIX_GUARD.test(source));
   for (const [file, content] of Object.entries(files)) writeFileSync(path.join(repo, file), content);
   execFileSync('git', ['-C', repo, 'add', '--', ...Object.keys(files)]); fixtureHead(repo);
   for (const [file, content] of Object.entries(files)) {
