@@ -729,6 +729,21 @@ async function pagedToolResult(cwd, input) {
   return result;
 }
 
+test('read_file allows key prefix documentation and the content guard source', async () => {
+  const repo = path.join(dir, 'key-prefix-docs'); mkdirSync(repo);
+  execFileSync('git', ['init', '-q', repo]);
+  const docs = 'Key prefixes: sk-ant-, sk-proj-, sk-svcacct-, sk-, AKIA, ASIA, rk_live_, sk_live_, AIza, glpat-, npm_, xoxa-, xoxb-, xoxe-, xoxo-, xoxp-, xoxr-, xoxs-, xapp-, ghp_, gho_, ghu_, ghs_, ghr_, hf_, github_pat_\n';
+  const source = readFileSync(new URL('../lib/anthropic-sdk.mjs', import.meta.url), 'utf8');
+  const files = { 'key-prefixes.txt': docs, 'anthropic-sdk.mjs': source };
+  for (const [file, content] of Object.entries(files)) writeFileSync(path.join(repo, file), content);
+  execFileSync('git', ['-C', repo, 'add', '--', ...Object.keys(files)]); fixtureHead(repo);
+  for (const [file, content] of Object.entries(files)) {
+    const result = await pagedToolResult(repo, { path: file });
+    assert.equal(result.is_error, undefined, `${file}: ${result.content}`);
+    assert.equal(result.content, content);
+  }
+});
+
 async function verifyPagedReads(cwd, providers, small, diagnostic = () => {}) {
   const first = await pagedToolResult(cwd, { path: 'lib/providers.mjs' });
   assert.equal(first.is_error, undefined, first.content);
@@ -789,7 +804,7 @@ test('paged read_file reconstructs providers HEAD in two bounded pages and filte
   mkdirSync(path.join(repo, 'lib'));
   writeFileSync(path.join(repo, 'lib/providers.mjs'), providers);
   writeFileSync(path.join(repo, 'small.txt'), small);
-  writeFileSync(path.join(repo, 'synthetic-token.txt'), 'ordinary line\n'.repeat(6000) + 'sk-ant-SYNTHETIC-TEST-ONLY\n');
+  writeFileSync(path.join(repo, 'synthetic-token.txt'), 'ordinary line\n'.repeat(6000) + 'sk-ant-SYNTHETIC-TEST-ONLY-FAKE\n');
   writeFileSync(path.join(repo, 'exact-limit.txt'), 'x'.repeat(65536));
   writeFileSync(path.join(repo, 'oversized-line.txt'), 'x'.repeat(65537));
   writeFileSync(path.join(repo, 'oversized-blob.txt'), 'line\n'.repeat(220000));
@@ -1128,7 +1143,7 @@ test('hard link barrier refuses a tracked regular file with multiple links', asy
 
 test('HEAD only rejects index and worktree contents and applies content filter', async () => {
   const repo = path.join(dir, 'head-fixture'); mkdirSync(repo); execFileSync('git', ['init', '-q', repo]);
-  const initial = { 'normal.txt': 'HEAD_VALUE', 'skip.txt': 'HEAD_SKIP', 'staged-delete.txt': 'HEAD_DELETED_INDEX', 'credentials.txt': 'public ghp_FAKE_TOKEN', 'cloud.txt': 'AKIAFAKEVALUE', 'private.txt': '-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----', 'service.txt': 'clean line\nghp_FAKE_TOKEN\n', 'other1.txt': 'sk-ant-FAKE', 'other2.txt': 'sk-FAKE', 'other3.txt': 'github_pat_FAKE', 'other4.txt': 'xoxb-FAKE', 'other5.txt': 'xoxp-FAKE', 'pgp.txt': '-----BEGIN PGP PRIVATE KEY BLOCK-----', 'binary.txt': Buffer.from([115, 0, 107, 0, 45, 0]), 'more1.txt': 'ASIAFAKE', 'more2.txt': 'rk_live_FAKE', 'more3.txt': 'sk_live_FAKE', 'more4.txt': 'AIzaFAKE', 'more5.txt': 'glpat-FAKE', 'more6.txt': 'npm_' + 'A'.repeat(36), 'more7.txt': 'xoxa-FAKE', 'more8.txt': 'xoxe-FAKE', 'more9.txt': 'xapp-FAKE', 'safe.txt': 'disk-thrash task-run risk-aware akia laughs_ highs_', 'long1.txt': 'quote\\nsk-ant-FAKE', 'long2.txt': 'value%3Dsk-ant-FAKE', 'long3.txt': 'prefixsk-proj-FAKE', 'long4.txt': 'prefixsk-svcacct-FAKE', 'long5.txt': 'gho_FAKE', 'long6.txt': 'ghu_FAKE', 'long7.txt': 'ghs_FAKE', 'long8.txt': 'ghr_FAKE', 'long9.txt': 'hf_FAKE', 'long10.txt': 'PuTTY-User-Key-File-3: ssh-rsa', 'package-lock.json': 'utm_source=npm_fund' };
+  const initial = { 'normal.txt': 'HEAD_VALUE', 'skip.txt': 'HEAD_SKIP', 'staged-delete.txt': 'HEAD_DELETED_INDEX', 'credentials.txt': 'public ghp_FAKE' + 'A'.repeat(32), 'cloud.txt': 'AKIAFAKE' + 'A'.repeat(12), 'private.txt': '-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----', 'service.txt': 'clean line\nghp_FAKE' + 'A'.repeat(32) + '\n', 'other1.txt': 'sk-ant-FAKE' + 'A'.repeat(16), 'other2.txt': 'sk-FAKE' + 'A'.repeat(16), 'other3.txt': 'github_pat_FAKE' + 'A'.repeat(18), 'other4.txt': 'xoxb-FAKE' + 'A'.repeat(6), 'other5.txt': 'xoxp-FAKE' + 'A'.repeat(6), 'pgp.txt': '-----BEGIN PGP PRIVATE KEY BLOCK-----', 'binary.txt': Buffer.from([115, 0, 107, 0, 45, 0]), 'more1.txt': 'ASIAFAKE' + 'A'.repeat(12), 'more2.txt': 'rk_live_FAKE' + 'A'.repeat(12), 'more3.txt': 'sk_live_FAKE' + 'A'.repeat(12), 'more4.txt': 'AIzaFAKE' + 'A'.repeat(31), 'more5.txt': 'glpat-FAKE' + 'A'.repeat(16), 'more6.txt': 'npm_' + 'A'.repeat(36), 'more7.txt': 'xoxa-FAKE' + 'A'.repeat(6), 'more8.txt': 'xoxe-FAKE' + 'A'.repeat(6), 'more9.txt': 'xapp-FAKE' + 'A'.repeat(6), 'safe.txt': 'disk-thrash task-run risk-aware akia laughs_ highs_', 'long1.txt': 'quote\\nsk-ant-FAKE' + 'A'.repeat(16), 'long2.txt': 'value%3Dsk-ant-FAKE' + 'A'.repeat(16), 'long3.txt': 'prefixsk-proj-FAKE' + 'A'.repeat(16), 'long4.txt': 'prefixsk-svcacct-FAKE' + 'A'.repeat(16), 'long5.txt': 'gho_FAKE' + 'A'.repeat(32), 'long6.txt': 'ghu_FAKE' + 'A'.repeat(32), 'long7.txt': 'ghs_FAKE' + 'A'.repeat(32), 'long8.txt': 'ghr_FAKE' + 'A'.repeat(32), 'long9.txt': 'hf_FAKE' + 'A'.repeat(26), 'long10.txt': 'PuTTY-User-Key-File-3: ssh-rsa', 'package-lock.json': 'utm_source=npm_fund' };
   for (const [file, content] of Object.entries(initial)) writeFileSync(path.join(repo, file), content);
   execFileSync('git', ['-C', repo, 'add', '--', ...Object.keys(initial)]); fixtureHead(repo);
   execFileSync('git', ['-C', repo, 'update-index', '--force-remove', '--', 'staged-delete.txt']);
