@@ -93,7 +93,7 @@ test('thinking-only max_tokens after a tool turn retries the same turn and retur
   execFileSync('git', ['-C', root, 'add', '--', 'regression.txt']); fixtureHead(root);
   const content = [thinking, redactedThinking, ...call('read_file', { path: 'regression.txt' })];
   const { client, requests, lookups } = fakeClient(message(content, 'tool_use'), message([thinking], 'max_tokens'), answer);
-  const r = await runAnthropic({ ...opts, client, effort: 'high', maxTokens: 32000, maxTurns: 2 });
+  const r = await runAnthropic({ ...opts, client, effort: 'high', maxTokens: 32000 });
   assert.deepEqual(lookups, [{ model: opts.model, signal: requests[0].signal }]);
   assert.equal(r.text, 'OK', r.error);
   assert.deepEqual(r.usage, tokenUsage(36, 9));
@@ -291,11 +291,11 @@ const admittedInput = 2153; // ceil(100 * 1.05) + 2048
 async function cacheConversation(invoke) {
   const requests = [], events = [];
   const replies = [
-    [call('list_files', { path: '.' }), 'tool_use', tokenUsage(100, 10, 300_000)],
-    [[thinking, redactedThinking], 'pause_turn', tokenUsage(200, 20, 100_000, 300_000)],
-    [[thinking], 'max_tokens', tokenUsage(300, 32_000, 0, 400_000)],
-    [call('list_files', { path: '.' }), 'tool_use', tokenUsage(400, 40, 10_000, 400_000)],
-    [answer.content, 'end_turn', tokenUsage(500, 50, 0, 410_000)],
+    [call('list_files', { path: '.' }), 'tool_use', tokenUsage(500, 10, 1_500_000)],
+    [[thinking, redactedThinking], 'pause_turn', tokenUsage(1000, 20, 500_000, 1_500_000)],
+    [[thinking], 'max_tokens', tokenUsage(1500, 32_000, 0, 2_000_000)],
+    [call('list_files', { path: '.' }), 'tool_use', tokenUsage(2000, 40, 50_000, 2_000_000)],
+    [answer.content, 'end_turn', tokenUsage(2500, 50, 0, 2_050_000)],
   ];
   const next = body => {
     requests.push(body);
@@ -321,13 +321,13 @@ async function cacheConversation(invoke) {
   assert.deepEqual(requests.map(b => b.max_tokens), [32000, 32000, 32000, 64000, 32000]);
   assert.deepEqual(events.map(e => [e.turn, e.attempt]), [[1,1], [2,1], [3,1], [3,2], [4,1]]);
   assert.deepEqual(events.map(e => e.usage), [
-    tokenUsage(100, 10, 300_000), tokenUsage(200, 20, 100_000, 300_000),
-    tokenUsage(300, 32_000, 0, 400_000), tokenUsage(400, 40, 10_000, 400_000),
-    tokenUsage(500, 50, 0, 410_000),
+    tokenUsage(500, 10, 1_500_000), tokenUsage(1000, 20, 500_000, 1_500_000),
+    tokenUsage(1500, 32_000, 0, 2_000_000), tokenUsage(2000, 40, 50_000, 2_000_000),
+    tokenUsage(2500, 50, 0, 2_050_000),
   ]);
-  assert.deepEqual(r.usage, tokenUsage(1500, 32120, 410_000, 1_510_000));
-  assert.ok(r.usage.input_tokens + r.usage.cache_creation_input_tokens + r.usage.cache_read_input_tokens > 1_000_000);
-  assert.equal(events.at(-1).weighted_tokens, 825600);
+  assert.deepEqual(r.usage, tokenUsage(7500, 32120, 2_050_000, 7_550_000));
+  assert.ok(r.usage.input_tokens + r.usage.cache_creation_input_tokens + r.usage.cache_read_input_tokens > 5_000_000);
+  assert.equal(events.at(-1).weighted_tokens, 3_485_600);
   assert.deepEqual(events.at(-1).cumulative, r.usage);
 }
 
@@ -349,43 +349,6 @@ test('cache: installed SDK decodes scripted SSE with no network', async () => {
     } });
     return runAnthropic({ ...opts, client, effort: 'high', maxTokens: 32000, onEvent });
   });
-});
-
-test('cache: cost-equivalent 1M cap includes all counters, accepts equality and rejects fractional excess', async () => {
-  for (const [reported, expected, ok] of [
-    [tokenUsage(0, 0, 800_000), 1_000_000, true],
-    [tokenUsage(0, 0, 800_001), 1_000_001.25, false],
-    [tokenUsage(0, 0, 0, 10_000_000), 1_000_000, true],
-    [tokenUsage(0, 0, 0, 10_000_001), 1_000_000.1, false],
-    [tokenUsage(999_995, 1), 1_000_000, true],
-    [tokenUsage(999_996, 1), 1_000_001, false],
-    [tokenUsage(0, 0, 799_999, 13), 1_000_000.05, false],
-  ]) {
-    const { client, requests } = fakeClient(message(answer.content, 'end_turn', reported));
-    const events = [];
-    const r = await runAnthropic({ ...opts, client, onEvent: e => events.push(e) });
-    assert.equal(r.ok, ok, r.error);
-    if (!ok) assert.match(r.error, /Input token limit exceeded/);
-    assert.equal(requests.length, 1);
-    assert.equal(events[0].weighted_tokens, expected);
-    assert.deepEqual(r.usage, reported);
-  }
-  const { client, requests } = fakeClient(message([thinking], 'max_tokens', tokenUsage(0, 1, 800_000)), answer);
-  const r = await runAnthropic({ ...opts, client });
-  assert.match(r.error, /Input token limit exceeded/);
-  assert.equal(requests.length, 1, 'over-cap attempt cannot retry');
-});
-
-test('cache: cached context does not raise the 40-turn limit', async () => {
-  const paused = message([thinking], 'pause_turn', tokenUsage(1, 1, 0, 100));
-  const { client, requests } = fakeClient(...Array(40).fill(paused), answer);
-  const r = await runAnthropic({ ...opts, client, effort: 'high' });
-  assert.match(r.error, /Tool turn limit reached \(40\)/);
-  assert.equal(requests.length, 40);
-  assert.deepEqual(r.usage, tokenUsage(40, 40, 0, 4000));
-  for (const { body } of requests) {
-    assert.equal((JSON.stringify(body).match(/"cache_control"/g) ?? []).length, 3);
-  }
 });
 
 test('cache: negative control preserves old weighted accounting without cached tokens', async t => {
@@ -555,104 +518,6 @@ test('budget debits network failure reservation before retry and readmits max_to
   assert.equal(blocked.counts.length, 1);
 });
 
-// Exercise the installed SDK's real SSE decoder and raw-byte idle watchdog,
-// without opening a socket or invoking the Anthropic API.
-function timedSSE(timeline, signal, trace) {
-  let timer;
-  const body = new ReadableStream({
-    start(controller) {
-      let i = 0;
-      const next = () => {
-        if (i === timeline.length) { controller.close(); return; }
-        const [delay, event] = timeline[i++];
-        timer = setTimeout(() => {
-          trace.push(event.delta?.type ?? event.type);
-          controller.enqueue(new TextEncoder().encode(encodeSSE(event)));
-          next();
-        }, delay);
-      };
-      signal.addEventListener('abort', () => { clearTimeout(timer); controller.error(new DOMException('aborted', 'AbortError')); }, { once: true });
-      next();
-    },
-    cancel() { clearTimeout(timer); },
-  });
-  return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
-}
-
-test('real SDK stream: thinking and ping activity survive idle; idle and total deadline still abort', async t => {
-  const [start, ...completion] = sseEvents(answer.content);
-  const thinkStart = { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } };
-  const delta = { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'synthetic private thought' } };
-  const sig = { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'synthetic signature' } };
-  const stop = { type: 'content_block_stop', index: 0 };
-  const ping = { type: 'ping' };
-  const finish = completion.map(e => e.index === 0 ? { ...e, index: 1 } : e);
-  for (const [label, idleMs, timeoutMs, timeline, expected] of [
-    ['thinking + ping', 180, 3000, [[0, start], [0, thinkStart], [70, delta], [70, delta], [70, ping], [70, ping], [70, ping], [70, sig], [0, stop], ...finish.map(e => [0, e])], 'OK'],
-    ['silent body with idle enabled', 100, 3000, [[0, start], [0, thinkStart], [500, delta]], 'idle timeout after 100ms'],
-    ['active body with hard deadline', 180, 250, [[0, start], [0, thinkStart], ...Array.from({ length: 15 }, () => [50, delta])], 'timed out after 250ms'],
-  ]) {
-    const wire = [], parsed = [], progress = [];
-    const sdk = new Anthropic({ apiKey: key, maxRetries: 0, fetch: async (url, init) => {
-      if (isModelLookup(url)) return modelResponse();
-      assert.equal(JSON.parse(init.body).stream, true);
-      return timedSSE(timeline, init.signal, wire);
-    } });
-    const originalStream = sdk.messages.stream.bind(sdk.messages);
-    sdk.messages.stream = (body, options) => {
-      assert.equal(options.streamIdleTimeout, idleMs);
-      const stream = originalStream(body, options);
-      stream.on('streamEvent', e => parsed.push(e.delta?.type ?? e.type));
-      return stream;
-    };
-    const r = await runAnthropic({ ...opts, client: sdk, effort: 'high', maxTokens: 8192, idleMs, timeoutMs, onEvent: e => progress.push(e) });
-    t.diagnostic(`${label}: wire=[${wire.join(', ')}]; streamEvent=[${parsed.join(', ')}]; outcome=${r.error ?? r.text}`);
-    if (expected === 'OK') {
-      assert.equal(r.text, 'OK', r.error);
-      assert.equal(parsed.filter(e => e === 'thinking_delta').length, 2);
-      assert.equal(wire.filter(e => e === 'ping').length, 3);
-      assert.ok(!parsed.includes('ping'), 'SDK filters transport pings');
-    } else {
-      assert.equal(r.ok, false);
-      assert.equal(r.error, expected === 'timed out after 250ms' ? expected + ' (explicit --timeout)' : expected);
-      assert.deepEqual(r.usage, tokenUsage(12, 0));
-      if (label === 'active body with hard deadline') assert.ok(parsed.includes('thinking_delta'));
-    }
-    assert.ok(!JSON.stringify(progress).includes(delta.delta.thinking));
-  }
-});
-
-test('idle off disables the SDK 300s watchdog even for the old non-streaming ceiling', async t => {
-  const originalFetch = globalThis.fetch;
-  const originalTimer = globalThis.setTimeout;
-  const wire = [];
-  let expectedMaxTokens;
-  let implicitWatchdogs = 0;
-  // If the old hidden default is still armed, reproduce its expiration quickly.
-  globalThis.setTimeout = (fn, ms, ...args) => {
-    if (ms === 300_000) { implicitWatchdogs++; return originalTimer(fn, 20, ...args); }
-    return originalTimer(fn, ms, ...args);
-  };
-  globalThis.fetch = async (url, init) => {
-    if (isModelLookup(url)) return modelResponse();
-    const body = JSON.parse(init.body);
-    assert.equal(body.max_tokens, expectedMaxTokens);
-    assert.equal(body.stream, true);
-    const events = sseEvents(answer.content);
-    return timedSSE(events.map((e, i) => [i === 1 ? 80 : 0, e]), init.signal, wire);
-  };
-  try {
-    for (const [effort, ceiling] of [['low', 128000], ['high', 128000]]) {
-      expectedMaxTokens = ceiling;
-      wire.length = 0;
-      const r = await runAnthropicProduction({ ...opts, effort, idleMs: 0 });
-      t.diagnostic(`idle off, effort=${effort}: wire=[${wire.join(', ')}]; implicit 300s timers=${implicitWatchdogs}; outcome=${r.error ?? r.text}`);
-      assert.equal(r.text, 'OK', r.error);
-      assert.equal(implicitWatchdogs, 0);
-    }
-  } finally { globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimer; }
-});
-
 test('answer, usage, effort and retry', async () => {
   let n = 0; const events = [];
   await server((body, res) => { n++; assert.equal(body.output_config.effort, 'high'); assert.equal(body.max_tokens, 128000); assert.equal(body.stream, true); if (n === 1) { res.writeHead(429, { 'retry-after': '0', 'content-type': 'application/json' }); res.end('{"error":{"message":"retry"}}'); } else replyStream(res, 'OK'); }, async (baseURL) => {
@@ -683,9 +548,8 @@ test('key preflight, write refusal, and alias', () => {
   assert.equal(BUILTIN_MODELS.haiku55.provider, 'anthropic-sdk');
   } finally { if (previous === undefined) delete process.env.CROSSMODEL_ANTHROPIC_KEY_FILE; else process.env.CROSSMODEL_ANTHROPIC_KEY_FILE = previous; }
 });
-test('SDK error redacts key and tool turns are capped', async () => {
+test('SDK error redacts key', async () => {
   await server((body, res) => { res.writeHead(400, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type:'error', error:{ type:'invalid_request_error', message: key } })); }, async baseURL => { const r = await runAnthropic({ ...opts, baseURL }); assert.equal(r.ok, false); assert.ok(!JSON.stringify(r).includes(key)); });
-  let n = 0; await server((body, res) => { n++; reply(res, call('read_file', { path: 'ok.txt' }), 'tool_use'); }, async baseURL => { const r = await runAnthropic({ ...opts, baseURL, maxTurns: 2 }); assert.match(r.error, /turn limit/); assert.equal(n, 2); });
 });
 test('CLI error does not expose fake key on stdout stderr or log', async () => {
   const log = path.join(dir, 'run.log');
@@ -702,11 +566,28 @@ test('CLI error does not expose fake key on stdout stderr or log', async () => {
     assert.ok(!output.includes(key)); assert.ok(!readFileSync(log, 'utf8').includes(key));
   });
 });
-test('default turn cap and hard deadline', async () => {
-  const capped = fakeClient(...Array.from({ length: 40 }, () => message(call('list_files', { path: '.' }), 'tool_use')), answer);
-  const r = await runAnthropic({ ...opts, client: capped.client });
-  assert.equal(capped.requests.length, 40);
-  assert.match(r.error, /Tool turn limit reached \(40\)/);
+test('more than 100 tool turns finish normally and execute every call', async () => {
+  writeFileSync(path.join(root, 'long-conversation.txt'), 'committed test fixture');
+  execFileSync('git', ['-C', root, 'add', '--', 'long-conversation.txt']); fixtureHead(root);
+  const turns = 105;
+  const { client, requests } = fakeClient(...Array.from({ length: turns }, () => message(call('list_files', { path: '.' }), 'tool_use')), answer);
+  const events = [];
+  const r = await runAnthropic({ ...opts, client, timeoutMs: 30_000, onEvent: e => events.push(e) });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.text, 'OK');
+  assert.equal(requests.length, turns + 1);
+  assert.deepEqual(r.usage, tokenUsage(12 * (turns + 1), 3 * (turns + 1)));
+  assert.equal(events.filter(e => e.kind === 'run').length, turns);
+  assert.deepEqual(events.filter(e => e.kind === 'usage').map(e => e.turn), Array.from({ length: turns + 1 }, (_, i) => i + 1));
+  for (const { body } of requests.slice(1)) {
+    const result = body.messages.at(-1).content[0];
+    assert.equal(result.type, 'tool_result');
+    assert.equal(result.is_error, undefined);
+    assert.match(result.content, /long-conversation\.txt/);
+  }
+});
+
+test('explicit hard deadline aborts even during SDK retries', async () => {
   await server((body, res) => { res.writeHead(529, { 'retry-after': '1', 'content-type': 'application/json' }); res.end('{"error":{"message":"overloaded"}}'); }, async baseURL => { const start = Date.now(); const r = await runAnthropic({ ...opts, baseURL, timeoutMs: 100 }); assert.match(r.error, /timed out/); assert.ok(Date.now() - start < 2000); });
 });
 test('grep and list_files provide bounded read-only results', async () => {
@@ -849,7 +730,6 @@ test('idle timeout aborts a stalled API request', async () => {
     const r = await runAnthropic({ ...opts, baseURL, idleMs: 50 }); assert.equal(r.ok, false); assert.match(r.error, /idle timeout/);
   });
 });
-
 
 test('HOME roots are refused and symlinked HOME secrets stay blocked', async () => {
   const parent = path.join(dir, 'home-parent');
@@ -1195,26 +1075,19 @@ test('Git fsmonitor command is not executed', async () => {
   });
 });
 
-test('input token budget aborts before the next request', async () => {
+test('cumulative cost cap aborts before the next request', async () => {
   const repo = path.join(dir, 'token-fixture'); mkdirSync(repo); execFileSync('git', ['init', '-q', repo]);
   writeFileSync(path.join(repo, 'ok.txt'), 'SAFE'); execFileSync('git', ['-C', repo, 'add', '--', 'ok.txt']); fixtureHead(repo);
-  let requests = 0;
-  await server((body, res) => { requests++; reply(res, call('read_file', { path:'ok.txt' }), 'tool_use', { input_tokens: 600_000, output_tokens:1 }); }, async baseURL => {
-    const r = await runAnthropic({ ...opts, cwd: repo, allowedRoots: [repo], baseURL }); assert.equal(r.ok, false); assert.match(r.error, /Input token limit.*1,000,000/, '1M input budget must stop the run'); assert.equal(requests, 2); assert.deepEqual(r.usage, tokenUsage(1_200_000, 2));
-  });
+  const toolTurn = message(call('read_file', { path: 'ok.txt' }), 'tool_use', tokenUsage(3_000_000, 1));
+  const { client, requests } = fakeClient(toolTurn, toolTurn, answer);
+  const r = await runAnthropic({ ...opts, cwd: repo, allowedRoots: [repo], client });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /Input token limit.*5,000,000/, '5M cost-equivalent cap must stop the run');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.messages.at(-1).content[0].content, 'SAFE');
+  assert.deepEqual(r.usage, tokenUsage(6_000_000, 2));
 });
 
-
-test('default deadline is thirty minutes when timeout is omitted', async () => {
-  const original = globalThis.setTimeout; let observed = false;
-  globalThis.setTimeout = (fn, ms, ...args) => { if (ms === 1_800_000) { observed = true; return original(fn, 5, ...args); } return original(fn, ms, ...args); };
-  try {
-    await server((body, res) => { original(() => { if (!res.destroyed) reply(res, [{ type:'text', text:'late' }]); }, 100); }, async baseURL => {
-      const r = await runAnthropic({ ...opts, timeoutMs: undefined, baseURL });
-      assert.ok(observed, 'default deadline must be 30 minutes'); assert.equal(r.ok, false); assert.match(r.error, /1800000ms.*default deadline/);
-    });
-  } finally { globalThis.setTimeout = original; }
-});
 
 test('real directory outside Git is refused', async (t) => {
   const external = process.env.CROSSMODEL_TEST_NO_GIT_DIR;

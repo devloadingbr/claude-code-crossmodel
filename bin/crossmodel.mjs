@@ -20,7 +20,7 @@ import { readFileSync, existsSync, appendFileSync, writeFileSync, symlinkSync } 
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { callModel, MODELS, BLOCKED, availableModels, capabilityError, DEFAULT_IDLE_MS } from '../lib/providers.mjs';
+import { callModel, MODELS, BLOCKED, availableModels, capabilityError } from '../lib/providers.mjs';
 // Retired aliases (lib/providers.mjs, blockedAliases) leave the table before anything resolves an alias.
 for (const retiredAlias of BLOCKED.keys()) delete MODELS[retiredAlias];
 import { readMode, writeMode, clearMode, parseUntil, describeUntil, MODE_PATH } from '../lib/mode.mjs';
@@ -526,18 +526,20 @@ Options:
                      the most recent. Use after a run dies — the context it already paid
                      for survives, and re-reading the repo is the expensive part.
   --file <path>      append a file's contents to the prompt
-  --timeout <ms>     a HARD ceiling. There is NO DEFAULT — omit it. A run takes as long as
-                     it takes, and the deadline somebody guessed is what actually kills
+  --timeout <ms>     a HARD ceiling. No default for CLI providers (anthropic-sdk: 60 minutes).
+                     For CLI providers, a run takes as long as it takes, and the deadline
+                     somebody guessed is what actually kills
                      runs and wastes everything already spent. Under --write, values below
                      600000 are refused: a kill mid-run leaves half-applied edits with no
                      rollback.
   --idle-timeout <ms>
-                     kill a run that has produced NO output for this long. ALSO OFF BY
-                     DEFAULT: silence only means something when there is a stream to be
-                     silent on, and with --no-stream (or a provider without one) a healthy
+                     kill a run that has produced NO output for this long. OFF BY DEFAULT
+                     for CLI providers; anthropic-sdk defaults to 10 minutes of inactivity.
+                     Use 0 or off to disable. For CLI providers, silence only means something
+                     when there is a stream to be silent on, and with --no-stream a healthy
                      run prints nothing until it finishes — an adversarial review runs ~40
                      minutes that way. For unattended batches where nobody is watching the
-                     heartbeat. Nothing kills a run automatically otherwise; the heartbeat
+                     heartbeat. CLI runs are not killed automatically otherwise; the heartbeat
                      reports the silence and Ctrl-C stops the whole process group.
   --schema <path>    JSON Schema for structured output (only providers whose CLI
                      supports it, e.g. codex. Elsewhere it is dropped with a
@@ -727,7 +729,7 @@ if (cwd) {
 // heartbeat below names how long the silence has lasted, and interrupting now takes the
 // child's whole process group with it.
 //
-// --timeout and --idle-timeout both remain, both opt-in, for callers who genuinely want a
+// For CLI providers, --timeout and --idle-timeout remain opt-in for callers who genuinely want a
 // ceiling — an unattended batch, where nobody is reading the heartbeat.
 const WRITE_TIMEOUT_FLOOR_MS = 600_000; // below 10 min, an explicit --write ceiling is a coin flip
 
@@ -737,7 +739,7 @@ if (timeoutRaw !== null && timeoutRaw !== undefined) {
   timeoutMs = Number(timeoutRaw);
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     console.error(`crossmodel: --timeout must be a positive number of milliseconds (got "${timeoutRaw}").`);
-    console.error('  Omitting it is the recommended choice: there is no default deadline, only an idle watchdog.');
+    console.error('  Omitting it uses the provider default (60 minutes for anthropic-sdk, none for CLI providers).');
     process.exit(1);
   }
   // 🔴 A timeout kill is DESTRUCTIVE under --write: the process dies by SIGKILL wherever it
@@ -757,9 +759,10 @@ if (timeoutRaw !== null && timeoutRaw !== undefined) {
   }
 }
 
-// The idle watchdog, off unless asked for. `0` or `off` is the default state.
+// Leave an omitted idle timeout undefined: CLI providers default to off,
+// but anthropic-sdk has its own watchdog. Explicit `0` or `off` disables it.
 const idleRaw = flag('idle-timeout');
-let idleMs = DEFAULT_IDLE_MS;
+let idleMs;
 if (idleRaw !== null && idleRaw !== undefined) {
   idleMs = idleRaw === 'off' ? 0 : Number(idleRaw);
   if (!Number.isFinite(idleMs) || idleMs < 0) {
@@ -768,7 +771,7 @@ if (idleRaw !== null && idleRaw !== undefined) {
   }
   // Silence is only evidence when there is a stream to be silent on. Without one, a healthy
   // run is silent from start to finish and this flag becomes a disguised deadline.
-  if (idleMs > 0 && has('no-stream') && !has('quiet')) {
+  if (idleMs > 0 && MODELS[alias].provider !== 'anthropic-sdk' && has('no-stream') && !has('quiet')) {
     console.error('crossmodel: --idle-timeout with --no-stream is a deadline in disguise — a run with no event');
     console.error('  stream prints nothing until it finishes, so ANY silence budget will eventually kill a healthy run.');
   }
