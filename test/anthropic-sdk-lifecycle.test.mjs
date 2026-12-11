@@ -290,3 +290,13 @@ test('idle off disables the SDK 300s watchdog even for the old non-streaming cei
     }
   } finally { globalThis.fetch = originalFetch; globalThis.setTimeout = originalTimer; }
 });
+
+test('explicit timeout must be finite and positive', async () => {
+  for (const timeoutMs of [0, -1, Infinity, NaN]) {
+    const { client, requests } = fakeClient();
+    const r = await runAnthropic({ ...opts, client, timeoutMs });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /positive finite/);
+    assert.equal(requests.length, 0);
+  }
+});
