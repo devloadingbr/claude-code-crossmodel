@@ -12,7 +12,7 @@
     {
       "name": "crossmodel",
       "source": "./",
-      "description": "Delegate work from Claude Code to any external LLM CLI (Codex, Grok, Cursor, OpenCode — and through it OpenRouter, Ollama and any OpenAI-compatible endpoint — or your own), spending that provider's quota instead of your Anthropic quota. Includes a deterministic multi-provider benchmark to decide what each model can be trusted with, and a permission policy that lets an agent write and test while git history stays yours.",
+      "description": "Delegate work from Claude Code to any external LLM CLI (Codex, Grok, Cursor, OpenCode — and through it OpenRouter, Ollama and any OpenAI-compatible endpoint — or your own), spending that provider's quota instead of your Anthropic quota. Includes a deterministic multi-provider benchmark to decide what each model can be trusted with. Agents work freely. Review the diff before committing and use --worktree for a separate checkout.",
       "version": "0.17.1",
       "author": {
         "name": "Marcelo"
