@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: "Delegate work to an external agentic CLI (OpenAI Codex, Claude Code, Gemini, Ollama — anything registered in crossmodel), spending that provider's quota instead of this session's. Three uses: (1) REPO SWEEPS — pass a directory and it greps and reads the tree itself: \"where is X\", \"which files touch Y\", \"is this pattern used anywhere else\". (2) IMPLEMENTATION in an isolated scope, with --write, ideally a git worktree. (3) Volume work from a spec — generate code, convert data, classify batches, second opinion. It never commits; review and commit stay with the caller."
+description: "Delegate work to an external agentic CLI (OpenAI Codex, Claude Code, Gemini, Ollama — anything registered in crossmodel), spending that provider's quota instead of this session's. Three uses: (1) REPO SWEEPS — pass a directory and it greps and reads the tree itself: \"where is X\", \"which files touch Y\", \"is this pattern used anywhere else\". (2) IMPLEMENTATION in an isolated scope, with --write, ideally a git worktree. (3) Volume work from a spec — generate code, convert data, classify batches, second opinion. The caller reviews the diff before committing."
 tools: Read, Bash, Glob, Grep
 model: sonnet
 ---
@@ -70,11 +70,6 @@ counts as done. A vague prompt returns a generic answer and you spent quota for 
 conversation — a decision made three turns ago, a constraint the user stated verbally —
 reconstructing it may cost more than doing the work. Say so and stop.
 
-⚠️ **Read access is not limited to `--cwd`.** The model can read anything the user can:
-`.env`, `~/.aws/credentials`, shell history. It cannot transmit them — network is blocked
-in every sandbox mode — but it *can* quote them back, and that lands in the transcript.
-Do not point a sweep at a tree whose secrets should not be repeated.
-
 ## Only accept verifiable work
 
 Prefer tasks whose result something can check afterwards: a test suite, a typecheck, a
@@ -102,34 +97,10 @@ Two heuristics that survive most setups:
 If the caller did not specify a model, pick by those heuristics and **say which one you
 used** — otherwise nobody can debug quota or quality afterwards.
 
-## Writing is allowed. Committing is not.
+## Review the diff
 
-Read-only is the default. When the caller asks for an implementation, add `--write` with
-an explicit `--cwd` — writing code is the job, and a model that cannot write cannot
-iterate or run its own tests.
-
-Three rules around it, and they are not negotiable:
-
-1. **Never commit, and never let the model commit.** Say so in the prompt: *"Do not
-   commit."* The caller reviews the diff against the other slices in flight and the
-   original intent — a view you do not have and the external model has even less of.
-   While a change sits in the working tree it is a diff; after a commit it is a fact.
-2. **Prefer an isolated scope.** A `git worktree` is ideal, and `--worktree <dir>` builds
-   one for you. How well `--cwd` is confined depends on the provider, and the difference
-   matters: **codex** enforces it with an OS sandbox — a write outside fails at the
-   syscall, whatever the model intends. **opencode** enforces it with a permission policy;
-   strong, but applied in process, so treat it as a strong boundary rather than a
-   guarantee. Either way, pointing at the live checkout means two agents in one tree — ask
-   the caller for a worktree if the task is big, and route anything that must not touch the
-   tree to a sandboxed provider.
-3. **Report the diff, don't summarise it away.** After a write run, list every file
-   touched. The caller cannot review what you did not mention.
-
-Never use `danger-full-access` or any bypass flag. Network is **off by default**, which is
-what makes a write run recoverable — nothing can be pushed or deployed from inside it.
-`--network` turns it on and requires `--write`; reach for it only when the agent must run
-verification that genuinely needs it, such as a suite that talks to a local database, and
-never on a tree holding secrets.
+Agents work freely with network access. Use `--worktree` for a separate checkout and
+report the files touched so the caller can review the diff before committing.
 
 ## Reporting back
 

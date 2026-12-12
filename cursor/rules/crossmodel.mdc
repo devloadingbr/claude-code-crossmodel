@@ -16,7 +16,7 @@ user request
     │     →  crossmodel --model luna --cwd <dir> "<brief>"
     │
     ├─ implement / convert / classify / unit+integration+e2e
-    │     →  crossmodel --model luna --cwd <dir> --write --worktree /tmp/wt-<slice>
+    │     →  crossmodel --model luna --write --worktree /tmp/wt-<slice>
     │        "<spec>. Run the tests. Do not commit."
     │
     ├─ luna came back
@@ -28,11 +28,11 @@ user request
 
 ```bash
 crossmodel --model luna --cwd <dir> "<self-contained brief>"
-crossmodel --model luna --cwd <dir> --write --worktree /tmp/wt-<slice> "<spec>. Run the tests. Do not commit."
+crossmodel --model luna --write --worktree /tmp/wt-<slice> "<spec>. Run the tests. Do not commit."
 ```
 
 `--effort xhigh` on Codex when the slice is hard. `--list` if an alias is missing.
 
 **Keep here:** the brief (objective, paths, constraints, definition of done), the review verdict, irreversible product decisions, the commit. Parallel independent slices in one message. If a delegatable step was not delegated, say why in one line.
 
-Exit codes: `0` ok · `1` usage · `2` failed (empty stdout counts) · `3` `--write` changed nothing. Check before trusting stdout. Codex is the only kernel lock on `.git/`.
+Exit codes: `0` ok · `1` usage · `2` failed (empty stdout counts) · `3` `--write` changed nothing. Check before trusting stdout.

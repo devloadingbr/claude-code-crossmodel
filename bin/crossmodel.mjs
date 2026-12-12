@@ -5,8 +5,7 @@
 //   crossmodel --model luna --file ./patch.diff "Review this diff"
 //   crossmodel --list
 //
-// Every provider is an agentic CLI: it runs in a working directory, reads the tree, and
-// with --write may edit inside it. The alias hides which binary that is.
+// A CLI agent works from the requested directory. The alias selects the provider and model.
 //
 // Exit codes:
 //   0  success — the model's answer is on stdout
@@ -435,7 +434,7 @@ Role-based routing — "who does what" instead of naming a model each time:
   not just that alias. A quota failure THIS call is recorded for the NEXT "--role" call
   to route around; it does not chain through the rest of the order within one
   invocation — re-running is a deliberate step, not an automatic retry, specifically so a
-  failed --write run never gets silently retried on top of a partially-edited tree.
+  failed run never gets silently retried on top of a partially-edited tree.
   claude (opus/sonnet/haiku/fable) is never a default candidate in any role — it shares this
   session's own quota, so routing to it defeats the point.
 
@@ -445,9 +444,8 @@ Teach — put a short primer in a project's CLAUDE.md (or AGENTS.md with --host 
   crossmodel teach --host cursor          # write it into ./AGENTS.md
 
   Names the aliases that actually work on this machine, and covers what cannot be guessed
-  from the code: exit-code semantics, which provider is genuinely sandboxed, and that
-  delegated models never commit. Lives between BEGIN/END markers, so re-running updates
-  it in place and deleting those lines removes it. Nothing outside the markers is touched.
+  from the code: exit codes and the diff review before committing. Re-run to update
+  the primer between its BEGIN/END markers.
 
 Install — wire Cursor as an orchestrator (user-level, $HOME only, never a project repo):
   crossmodel install --host cursor        # shim on PATH, always-on rule, setup skill, enforcement hook
@@ -479,26 +477,11 @@ Saver mode — for when this session's quota is nearly spent:
 
 Options:
   --model <alias>    which model (see --list)
-  --cwd <dir>        directory the model may read and explore. These CLIs are agentic —
-                     give them a repo and they grep and read it themselves, so you do
-                     not have to paste code into the prompt.
-  --write            let the model edit files inside --cwd (required with it). Off by
-                     default only because a sweep should not edit by accident — not
-                     because writing is a privilege. Writing is the job.
-
-                     THE POLICY, everywhere, every provider: the agent works freely —
-                     reads, edits, runs the build, runs the tests — and does not touch
-                     git history. Committing is the orchestrator's, because a change in
-                     the working tree is a diff you can throw away and a commit is a fact
-                     other work builds on.
-
-                     That rule is a CONTRACT, not a lock. codex is the only provider that
-                     enforces it in the kernel (.git/ is read-only inside its sandbox);
-                     everywhere else a determined agent could reach git through a shell.
-                     The thing that actually protects you is reviewing the diff, so make
-                     that cheap: point --write at --worktree and read what came back.
+  --cwd <dir>        working directory for the agent. Defaults to the current directory.
+  --write            verify that the run changed files (exit 3 on a verified no-op).
+                     CLI agents work freely in either case. Review the diff before committing.
   --worktree <dir>   create (or reuse) an isolated git worktree and use it as --cwd.
-                     Requires --write. node_modules is symlinked in automatically, because
+                     node_modules is symlinked in automatically, because
                      a worktree that cannot run the project's tests cannot verify its own
                      work. The worktree is left behind for you to review and remove —
                      that review is the point.
@@ -518,20 +501,12 @@ Options:
   --budget-tokens N  anthropic-sdk only: admit each request against cumulative input
                      + 5 × output tokens (positive integer), reserving estimated input
                      and limiting output. Refuse requests with fewer than 1024 output tokens.
-  --network          let the agent reach the network. OFF by default and requires --write.
-                     Turn it on when the agent must run the project's real verification —
-                     a test suite that talks to a local database cannot run without it, and
-                     an agent that cannot run your tests hands back unverified code.
+  --network          accepted for compatibility. CLI agents have network access by default.
   --resume <id>      continue an existing session instead of starting cold; "last" picks
                      the most recent. Use after a run dies — the context it already paid
                      for survives, and re-reading the repo is the expensive part.
   --file <path>      append a file's contents to the prompt
-  --timeout <ms>     a HARD ceiling. No default for CLI providers (anthropic-sdk: 60 minutes).
-                     For CLI providers, a run takes as long as it takes, and the deadline
-                     somebody guessed is what actually kills
-                     runs and wastes everything already spent. Under --write, values below
-                     600000 are refused: a kill mid-run leaves half-applied edits with no
-                     rollback.
+  --timeout <ms>     hard deadline. CLI providers have no default (anthropic-sdk: 60 minutes).
   --idle-timeout <ms>
                      kill a run that has produced NO output for this long. OFF BY DEFAULT
                      for CLI providers; anthropic-sdk defaults to 10 minutes of inactivity.
@@ -563,7 +538,7 @@ Sweep example — costs the provider's quota, not yours:
 
 Write example — point it at an isolated worktree, review the diff yourself, commit yourself:
   git worktree add /tmp/wt-feature -b feature
-  crossmodel --model luna --cwd /tmp/wt-feature --write \
+  crossmodel --model luna --cwd /tmp/wt-feature --write \\
     "Implement the spec in SPEC.md. Run the tests. Do not commit."
   git -C /tmp/wt-feature diff        # you review
   git -C /tmp/wt-feature commit ...  # you commit
@@ -577,10 +552,10 @@ if (has('list')) {
   const av = await availableModels();
   const width = Math.max(...Object.keys(av).map((k) => k.length));
   for (const [alias, v] of Object.entries(av)) {
-    const caps = v.ok ? `[reads files${v.write ? ', can --write' : ''}]` : `(${v.why})`;
+    const caps = v.ok ? `[${v.write ? 'agent can edit files' : 'no file edits'}]` : `(${v.why})`;
     console.log(`${v.ok ? '  ok  ' : '  --  '}${alias.padEnd(width)}  ${MODELS[alias].provider}/${MODELS[alias].model}  ${caps}`);
   }
-  console.log('\nAll providers are agentic CLIs: pass --cwd <dir> and they explore the repo themselves.');
+  console.log('\nUse --cwd <dir> to set the working directory.');
   console.log('Nothing here is configured? Run /crossmodel-setup.');
   process.exit(0);
 }
@@ -652,8 +627,8 @@ if (!MODELS[alias]) {
 //
 // 🔴 AN UNRECOGNISED FLAG IS AN ERROR, NOT SOMETHING TO SKIP.
 // This loop used to skip every token starting with `--`, known or not, so `--wrte` (a typo
-// for --write) vanished without a word: the run went ahead read-only, the agent reported it
-// could not write, and nothing anywhere said why. That is the same defect the unknown-
+// for --write) vanished without a word and skipped the requested edit check.
+// That is the same defect the unknown-
 // subcommand check below was written to fix, one level down — a typo silently changing what
 // the command does.
 const positional = [];
@@ -731,8 +706,6 @@ if (cwd) {
 //
 // For CLI providers, --timeout and --idle-timeout remain opt-in for callers who genuinely want a
 // ceiling — an unattended batch, where nobody is reading the heartbeat.
-const WRITE_TIMEOUT_FLOOR_MS = 600_000; // below 10 min, an explicit --write ceiling is a coin flip
-
 const timeoutRaw = flag('timeout');
 let timeoutMs = null;
 if (timeoutRaw !== null && timeoutRaw !== undefined) {
@@ -740,17 +713,6 @@ if (timeoutRaw !== null && timeoutRaw !== undefined) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     console.error(`crossmodel: --timeout must be a positive number of milliseconds (got "${timeoutRaw}").`);
     console.error('  Omitting it uses the provider default (60 minutes for anthropic-sdk, none for CLI providers).');
-    process.exit(1);
-  }
-  // 🔴 A timeout kill is DESTRUCTIVE under --write: the process dies by SIGKILL wherever it
-  // happens to be, and half-applied edits stay on disk with no rollback.
-  if (write && timeoutMs < WRITE_TIMEOUT_FLOOR_MS) {
-    console.error(
-      `crossmodel: --timeout ${timeoutMs}ms is too short for --write. A kill mid-run leaves half-applied\n` +
-      `edits on disk with no rollback, so this is refused rather than risked. Use at least ${WRITE_TIMEOUT_FLOOR_MS}ms,\n` +
-      '  or — better — drop --timeout entirely. There is no default deadline; a silent run is still caught\n' +
-      '  by the idle watchdog, and a working one is never killed for taking long.',
-    );
     process.exit(1);
   }
   if (!has('quiet')) {
@@ -790,22 +752,15 @@ const goalBudget = goalBudgetRaw === null ? undefined : Number(goalBudgetRaw);
 // creates the worktree, hands it over as --cwd, and leaves it in place afterwards —
 // removal stays manual on purpose, because the whole point is that you review the diff.
 // ── preflight: refuse before anything has a side effect ──────────────────────────────
-// Every reason this call cannot work, asked BEFORE the worktree block below creates a
-// directory, a branch and a set of symlinks. These checks used to live only inside
-// callModel, which runs after all of that, so `--worktree x --write --network` on a
-// provider with no network toggle left an orphaned worktree behind and then refused.
+// Check provider options before creating a worktree.
 {
   const refusal = capabilityError(alias, {
     write,
-    // The worktree does not exist yet; what matters here is only whether a writable scope
-    // was named at all, which either flag satisfies.
-    cwd: cwd ?? flag('worktree') ?? undefined,
     effort: flag('effort') ?? undefined,
     budgetTokens,
     goal,
     goalBudget,
     schemaPath: flag('schema') ?? undefined,
-    network: has('network'),
     resume: flag('resume') ?? undefined,
   });
   if (refusal) {
@@ -818,10 +773,6 @@ const worktree = flag('worktree');
 if (worktree) {
   if (cwd) {
     console.error('crossmodel: --worktree and --cwd are two answers to the same question. Pass one.');
-    process.exit(1);
-  }
-  if (!write) {
-    console.error('crossmodel: --worktree only makes sense with --write (a read-only sweep can just use --cwd).');
     process.exit(1);
   }
   const dir = path.resolve(worktree);
@@ -889,20 +840,10 @@ if (worktree) {
   }
 }
 
-if (write && !cwd) {
-  console.error('crossmodel: --write requires --cwd (or --worktree). Refusing to make the caller\'s current directory writable by accident.');
-  process.exit(1);
-}
-
-const network = has('network');
+const runCwd = cwd ?? process.cwd();
 const effort = flag('effort');
 const resume = flag('resume');
 
-// There was a `--unsandboxed` flag here for about an hour. It is gone, along with the
-// premise that produced it: crossmodel does not rank providers into confinement tiers and
-// does not withhold writing from an agent that was asked to write. Writing is the job. The
-// orchestrator reviewing the diff is the boundary, and a throwaway `--worktree` is how you
-// make that review cheap. See lib/permissions.mjs for the policy in one paragraph.
 // ── progress reporting ───────────────────────────────────────────────────────────────
 // Everything here goes to STDERR on purpose. stdout is the answer and nothing else —
 // that contract is what lets callers do `$(crossmodel ...)` and pipe into other tools.
@@ -982,17 +923,18 @@ const onEvent = (streaming || goal)
 // proving that `--effort xhigh` had actually taken meant digging through codex's session
 // transcript by hand. Settings you cannot see are settings you cannot trust.
 if (reportProgress || logPath) {
-  const bits = [alias, effort ?? 'default effort', write ? 'write' : 'read-only', `network: ${network ? 'on' : 'off'}`];
+  const bits = [alias, effort ?? 'default effort'];
+  if (write) bits.push('verify edits');
   if (resume) bits.push(`resume: ${resume}`);
   if (budgetTokens !== undefined) bits.push(`token budget: ${budgetTokens}`);
   if (goal) bits.push(`goal${goalBudget === undefined ? '' : ` budget: ${goalBudget}`}`);
-  say(`crossmodel: ${bits.join(' · ')} in ${cwd ?? process.cwd()}`);
+  say(`crossmodel: ${bits.join(' · ')} in ${runCwd}`);
 }
 
 // Snapshot for the no-op check below. Only providers with an event stream can report
 // edits as they happen; for the rest the tree itself has to be asked. Cheap, and it runs
 // before the model does anything.
-const treeBefore = write ? treeSignature(cwd) : null;
+const treeBefore = treeSignature(runCwd);
 const runStartedAt = Date.now();
 
 const r = await callModel(alias, prompt, {
@@ -1005,7 +947,6 @@ const r = await callModel(alias, prompt, {
   budgetTokens,
   goal,
   goalBudget,
-  network,
   resume: resume ?? undefined,
   onEvent,
 });
@@ -1032,25 +973,16 @@ if (!r.ok) {
   // A died-mid-run agent leaves two things behind: possibly-partial edits, and a session
   // that still holds everything it read. Say both, because the instinct is to relaunch —
   // and relaunching pays the expensive part (reading the repo) all over again.
-  // Only after a run that actually STARTED. A pre-flight guard (unknown flag, provider
-  // without write support) spawns nothing, so telling the caller to inspect the tree for
-  // half-applied edits sends them hunting for damage that cannot exist.
+  // Check the tree after launch because a CLI can edit with or without --write.
   let partialWrite = false;
-  if (write && r.started !== false) {
-    // Before scaring the caller, ask the tree. A child that died on startup — a sandbox
-    // that would not initialise, a bad flag, a failed auth — spawned and exited without
-    // touching anything, and `started` cannot see that because the process DID start.
-    // Measured: a cursor run rejected by its own sandbox produced a "may hold PARTIAL
-    // edits" warning and a --resume suggestion for a run that had done nothing at all.
-    // A post-mortem about damage that cannot exist sends people hunting, and teaches them
-    // to ignore the warning that matters.
-    const treeAfter = treeSignature(cwd);
+  if ((write || treeBefore !== null) && r.started !== false) {
+    const treeAfter = treeSignature(runCwd);
     const untouched = treeBefore !== null && treeAfter === treeBefore;
     if (untouched) {
-      console.error(`crossmodel: ${cwd} is UNCHANGED — the run failed before writing anything.`);
+      console.error(`crossmodel: ${runCwd} is UNCHANGED — the run failed before writing anything.`);
     } else {
       partialWrite = true;
-      console.error(`crossmodel: ${cwd} may hold PARTIAL edits — check \`git -C ${cwd} status\` before rerunning.`);
+      console.error(`crossmodel: ${runCwd} may hold PARTIAL edits — check \`git -C ${runCwd} status\` before rerunning.`);
       console.error('crossmodel: to continue where it stopped instead of starting cold: --resume last');
     }
   }
@@ -1094,14 +1026,13 @@ if (dispatchedGroup) {
 }
 
 if (!has('quiet')) {
-  const scope = cwd ? `, ${write ? 'WROTE IN' : 'swept'} ${cwd}` : '';
-  console.error(`crossmodel: ${alias} → ${r.provider}/${r.model}, ${r.ms}ms${scope}`);
+  console.error(`crossmodel: ${alias} → ${r.provider}/${r.model}, ${r.ms}ms in ${runCwd}`);
   // Say so when progress was asked for and could not be given, rather than leaving the
   // user to wonder whether the run was silent or the reporting was broken.
   if (streaming && !r.streamed) {
     console.error(`crossmodel: no progress stream — "${r.provider}" has no machine-readable event output wired up.`);
   }
-  if (write) console.error('crossmodel: review the diff and commit yourself — the model did neither.');
+  if (write || worktree || filesWritten) console.error('crossmodel: review the diff before committing.');
 }
 reportUsage();
 if (r.stop_reason === 'max_tokens') {
@@ -1124,18 +1055,14 @@ process.stdout.write(r.text);
 //     stream). Gating this on r.streamed alone meant a no-op silently exited 0 for every
 //     provider that has no event output — the exact hole this check exists to close.
 if (write) {
-  const treeAfter = r.streamed ? null : treeSignature(cwd);
-  const noSignal = r.streamed
-    ? filesWritten === 0
-    // 🔴 treeAfter === null must NOT read as "unchanged" and must not read as "wrote
-    // something" either. If git fails after the run — a lock, a .git the agent moved — the
-    // comparison is unknowable, and defaulting either way is a guess presented as a fact.
-    // The `!r.streamed && treeAfter === null` branch below is the one that says so.
-    : treeBefore !== null && treeAfter !== null && treeAfter === treeBefore;
+  const treeAfter = treeSignature(runCwd);
+  const sameTree = treeBefore !== null && treeAfter === treeBefore;
+  const outsideGit = treeBefore === null && treeAfter === null;
+  const noSignal = filesWritten === 0 && (sameTree || (r.streamed && outsideGit));
   // Neither the edit events nor git see a file written through the shell into an ignored
   // folder (a `.work/` report): before calling it a no-op, ask the filesystem by mtime.
   // `undefined` (find failed) keeps the old verdict rather than guessing.
-  const touched = noSignal ? touchedSince(cwd, runStartedAt) : null;
+  const touched = noSignal ? touchedSince(runCwd, runStartedAt) : null;
   const wroteNothing = noSignal && !touched;
   if (noSignal && touched) console.error(`crossmodel: no edit event, but ${touched} changed during the run — counting it as written.`);
 
@@ -1147,18 +1074,12 @@ if (write) {
     // explained why — so destroying it was the worst possible place for that bug.
     // Setting exitCode lets the script end normally, which flushes.
     process.exitCode = 3;
-  } else
-
-  // Not knowing is its own outcome and must not read as "it wrote something". Two ways to
-  // land here: the target was never a git repo (nothing to diff against), or git worked
-  // before the run and failed after it — a lock, or a .git the agent disturbed. The second
-  // was previously indistinguishable from success.
-  if (!r.streamed && (treeBefore === null || treeAfter === null)) {
+  } else if (filesWritten === 0 && (treeBefore === null || treeAfter === null) && !touched) {
     const why = treeBefore === null
-      ? `${cwd} is not a git repo`
-      : `git stopped answering in ${cwd} partway through — the tree may have been disturbed`;
+      ? `Git status was unavailable in ${runCwd} before the run`
+      : `git stopped answering in ${runCwd} partway through — the tree may have been disturbed`;
     console.error(
-      `crossmodel: could not verify whether any file changed — "${r.provider}" reports no events and ${why}.\n` +
+      `crossmodel: could not verify whether any file changed — ${why}.\n` +
       '  Check the tree yourself before treating this as done.',
     );
   }

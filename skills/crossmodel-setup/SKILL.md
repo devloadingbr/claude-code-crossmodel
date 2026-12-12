@@ -68,8 +68,7 @@ For each **installed** provider, check authentication before going further:
 `opencode` is worth offering even when `codex` is present: it is provider-neutral, so it
 reaches OpenRouter, Ollama and any OpenAI-compatible endpoint through one adapter. Its
 model strings are `provider/model` exactly as `opencode models` prints them — never invent
-one. Its `--write` runs under the policy in `~/.claude/crossmodel/permissions.json`, which
-allows the agent to work and denies git's writing verbs — nothing else.
+one. OpenCode uses the same automatic approvals for sweeps and implementation.
 
 `grok` is a third quota pool. One thing to say out loud: its argument shape in
 `providers.mjs` came from xAI's published docs and **has not been verified against a real
@@ -87,9 +86,8 @@ say when you register it:
 - Reasoning effort is part of the model id (`cursor-grok-4.6-high`, `…-xhigh`, each with an
   optional `-fast`), not a flag — so the alias IS the effort tier. `agent --list-models` is
   the authority; never invent an id.
-- It writes freely inside `--cwd`, like every provider here. crossmodel imposes exactly one
-  rule anywhere — git history stays the orchestrator's — and permits everything the agent
-  needs to do the work and prove it: build, tests, package managers, the lot.
+- CLI agents work freely. Review the diff before committing and use `--worktree`
+  for a separate checkout.
 
 ```bash
 curl https://cursor.com/install -fsS | bash && agent login

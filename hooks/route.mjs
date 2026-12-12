@@ -36,7 +36,7 @@ const BUILT_IN = {
     ['Sweep the repo: where is X, which files touch Y', 'cheap CLI-backed model via `delegate` + --cwd'],
     ['Investigate / diagnose across the repo', 'cheap CLI-backed model + --cwd, strong model confirms'],
     ['Filter candidates in a broad sweep', 'cheap model filters, strong model confirms'],
-    ['Implement inside the existing codebase (writing files)', 'mid-tier Claude subagent — external models are read-only here'],
+    ['Implement inside the existing codebase (writing files)', 'external CLI with --worktree, or a mid-tier Claude subagent when it needs this conversation'],
     ['Read a lot, conclude a little', 'ALWAYS a subagent — the win is the context that never enters yours'],
     ['Final review, subtle defect, security', 'strongest model, main loop'],
     ['Trade-off that is expensive to reverse', 'strongest model, main loop'],
@@ -101,29 +101,14 @@ ${caveat}
 
 ${lines.join('\n')}${unused}
 
-THE RULE THAT IS NOT NEGOTIABLE
-Only delegate work that a deterministic verifier can check afterwards — a test, a
-typecheck, a schema validation, a closed list, a project gate. A benchmark score
-measures the pair model+verifier, not the model alone: remove the verifier and you have
-no way to know when it was wrong. No verifier available? Move it up a tier.
+Prefer tasks with verifiable results, such as a test, typecheck, schema validation,
+closed list or project gate.
 
-HOW DELEGATION ACTUALLY WORKS
-Every provider here is an AGENTIC CLI: give it --cwd and it greps and reads the tree
-itself. You do not paste code into the prompt, and a repo-wide sweep costs their quota,
-not yours. With --write it may also edit, confined to that directory.
-What it cannot see is THIS conversation — so state the goal, the constraints and the
-definition of done explicitly, every time.
+Pass --cwd to aim the CLI at the project. State the goal, constraints and definition of
+done in the brief so the agent has the context it needs.
 
-SUBAGENTS WRITE AND PROVE — YOU REVIEW AND COMMIT
-Delegated models may edit files (--write with an explicit --cwd, confined to it) and must
-run the gate. What they never do is COMMIT. The checkpoint is not who touched the file,
-it is what enters history: in the working tree a change is a diff you can throw away;
-after a commit it is a fact other work builds on.
-Review is yours because only you see the other slices in flight and the original intent —
-a delegated model holds exactly the view you handed it. For anything sizeable, give it a
-git worktree so two agents never share a tree.
-The saving is untouched: sweeping, reasoning, drafting and testing ran on their quota.
-Only review and commit come home.
+Agents work freely. Review the diff before committing and use --worktree for a separate
+checkout.
 
 OBLIGATIONS
 1. Subagents do NOT inherit this conversation. Self-contained briefing: objective, file
@@ -158,7 +143,7 @@ Delegate by default (prefer ${pref}):
 - "where is X" / "which files touch Y" / "does this pattern exist" — sweep with --cwd,
   do not Read and Grep your way there yourself
 - read a lot to conclude a little — sweep, and ask several questions in ONE sweep
-- code from a spec a test can check — --write in an isolated dir, then review the diff
+- code from a spec a test can check — use --worktree for a separate checkout
 - bulk conversion, classification into a closed list, independent second opinion
 
 Call the CLI STRAIGHT FROM BASH:
@@ -166,9 +151,7 @@ Call the CLI STRAIGHT FROM BASH:
 The \`delegate\` subagent is itself a Claude model and spends the quota you are saving.
 Reach for it only when the output is large or the batch is long.
 
-Still yours, and not negotiable: final review, decisions expensive to reverse, and the
-commit. Never delegate what no verifier can check — no test, no typecheck, no closed
-list means move it back up a tier.
+Review the diff and the verification before committing.
 </crossmodel_saver>`;
 }
 

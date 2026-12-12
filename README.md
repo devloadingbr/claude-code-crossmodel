@@ -7,9 +7,8 @@ Anthropic quota. `crossmodel` hands work to an external agentic CLI — OpenAI's
 Grok Build, the Cursor CLI, or OpenCode and through it OpenRouter, Ollama and anything
 OpenAI-compatible — so it bills to *that* provider's pool instead.
 
-"Agentic" is the load-bearing word. These are not chat endpoints: point one at a
-directory and it greps and reads the tree itself, and with `--write` it edits inside that
-directory. A repo-wide sweep costs their quota, not yours.
+Point an agentic CLI at a directory and it can read, edit and test the project using
+its own provider quota.
 
 The catch nobody addresses: **how do you know what the cheap model can actually do?**
 So this ships with a deterministic benchmark. No LLM judges another LLM; a test suite
@@ -89,9 +88,8 @@ curl -fsSL https://x.ai/cli/install.sh | bash
 account, and the shipped `flash` alias uses one. It is also provider-neutral, so the same
 binary later reaches OpenRouter, Ollama or any OpenAI-compatible endpoint.
 
-**Codex** is the one whose OS sandbox makes `.git/` read-only, so a `--write` run can
-edit and cannot commit. Writing itself is not reserved for it. It bills to a ChatGPT
-subscription rather than a metered API key.
+**Codex** bills to a ChatGPT subscription and uses
+`--dangerously-bypass-approvals-and-sandbox` for both fresh and resumed exec runs.
 
 **Grok Build** is documented by xAI as an agentic CLI. 🟡 Documentation-only, not measured
 here (docs.x.ai/build, read 2026-08-12). It needs a SuperGrok or X Premium+ subscription;
@@ -135,7 +133,7 @@ What the agent should type:
 
 ```bash
 crossmodel --model luna --cwd <dir> "<self-contained question>"
-crossmodel --model luna --cwd <dir> --write --worktree /tmp/wt-<slice> "<spec>. Run the tests. Do not commit."
+crossmodel --model luna --write --worktree /tmp/wt-<slice> "<spec>. Run the tests. Do not commit."
 ```
 
 House setup: Grok 4.6 directs, luna does everything else. Anthropic (`sonnet` / `opus` / `haiku` / `fable`) only when the user names Claude this turn. Same contract: they write and prove; you review and commit.
@@ -159,7 +157,7 @@ packaging, so `bench/providers.mjs` moved to `lib/providers.mjs`. The npm packag
 under `node --test` (the script is `node --test test/*.test.mjs` — on Node 22 a bare
 directory argument discovers nothing). CI runs the tests plus `node --check` over every
 tracked `.mjs`. The suite caught a bug the same day it was written, where rewriting a
-comment deleted the line emitting `--force` and `--mode ask` for Cursor, which would have
+comment deleted Cursor launch arguments, which would have
 made a write run hang and a sweep silently writable.
 
 ---
@@ -194,11 +192,10 @@ rather than implying files changed.
 
 #### Flags
 
-**Flags are strict.** An unrecognised flag is an error: `--wrte` cannot disappear and turn
-the run into an accidental read-only call. A flag with no value, or followed by another
+**Flags are strict.** An unrecognised flag is an error: `--wrte` cannot disappear and silently
+skip the requested file-change check. A flag with no value, or followed by another
 flag, is also an error: `--timeout` does not fall back to its default and `--cwd` does not
-inherit the caller's directory. Capability checks for `--network`, `--effort` and
-`--resume` run before `--worktree` creates anything, so a bad combination leaves no
+inherit the caller's directory. Capability checks for `--effort` and `--resume` run before `--worktree` creates anything, so a bad combination leaves no
 orphaned worktree or branch.
 
 #### Repo sweeps — the part worth stealing
@@ -344,43 +341,11 @@ exit-code semantics, that the git rule is a contract, and who commits.
 
 ## Design principle: subagents write and prove, the orchestrator reviews and commits
 
-Writing code is the job. A delegated model that cannot write can't iterate, can't run its
-own tests, and can't finish anything — so `--write` exists and is meant to be used.
+CLI agents work freely, including network access. Review the diff before committing and
+use `--worktree` for a separate checkout.
 
-The checkpoint is not *who touched the file*. It is **what enters history**. While a
-change sits in the working tree it is visible in a diff and cheap to throw away. After a
-commit it is a fact other things get built on. So the boundary sits there:
-
-| Step | Who | Why |
-|---|---|---|
-| Write the code | subagent, any provider | it's the work |
-| Run the gate | subagent | it has to prove it didn't break anything |
-| **Review the whole** | **orchestrator** | only it sees the other slices and the original intent |
-| **Commit** | **orchestrator** | the step that leaves the reach of "undo" |
-
-**Why the orchestrator and not the subagent.** A delegated model holds exactly the view
-it was handed. It doesn't know the decision made three turns ago, the constraint stated
-in passing, or the four other slices in flight. That view is enough to write a correct
-function and nowhere near enough to judge whether it belongs.
-
-**Why external models get an isolated scope.** An external CLI runs *its own* agent loop
-with its own definition of "done" and its own appetite for adjacent cleanup — unlike a
-Claude subagent, which runs under this harness's rules. That's a scoping problem, not a
-reason to forbid writing, so `--write` requires an explicit `--cwd` and asks the provider to
-scope edits to it. The git rule is a contract a cooperating agent honours, not a lock —
-`codex` is the only provider that enforces it in the kernel. Point `--write` at a `git
-worktree` and two agents can work at once without meeting; that isolation is also what
-makes reviewing the diff cheap.
-
-Verified, not assumed for codex: with `--write`, edits inside the directory succeed and
-edits outside are rejected (`patch rejected: writing outside of the project`); `.git/` is
-read-only. Grok Build's OS sandbox is documented, not measured here — see below. OpenCode's
-policy is not a sandbox. Network is blocked by default in both measured codex modes, so
-nothing can push, deploy, or call a webhook — and it stays that way unless you pass
-`--network`, which requires `--write` and exists so an agent can run a test suite that
-talks to a local service. Opening it is a real widening of scope: with network on, "cannot
-call a webhook" no longer holds. Grant it when you want the agent's work verified, not by
-default. After a `--write` run, read `git -C <dir> log` as well as the diff.
+`--write` requests a file-change check and exit code 3 on a verified no-op. `--network`
+is accepted for compatibility.
 
 `--cwd` is resolved to an absolute path and checked for existence before any provider is
 spawned. This closes a bug where a relative directory was resolved twice — `--cwd lib`
@@ -388,7 +353,7 @@ became `lib/lib` — and applies to providers whose directory is a flag (`--work
 `--dir` or `--cwd`) as well as those using the child's process directory.
 
 ```
-orchestrator ──asks──▶ model ──writes in an isolated scope + proves──▶ orchestrator reviews ──▶ commits
+orchestrator ──asks──▶ model ──writes and tests──▶ orchestrator reviews ──▶ commits
 ```
 
 The saving is untouched: the expensive part — sweeping, reasoning, drafting, testing —
@@ -398,30 +363,13 @@ runs on the external provider's quota. Only review and commit come home.
 
 ## Letting it verify its own work
 
-The single most expensive lesson from real use: **an agent that cannot run your tests hands
-back unverified code, and the verification bounces straight back to you.**
-
-Measured here on 2026-08-05. Two implementation phases were delegated with `--write`. Both
-wrote tests. Neither could run the ones that touch a database, because the sandbox blocks
-network and the database listens on localhost. One of those unrun tests was already
-failing against the code that shipped with it — a payment processor that guaranteed *one
-row* but not *one write*, so a redelivered out-of-order event would flip a settled payment
-back to pending. The test named the bug. Nobody saw it run.
-
-So network is a flag now, off by default:
+Agents can run the project's gate, including tests that use a local service.
 
 ```bash
-crossmodel --model luna --worktree /tmp/wt-feature --write --network \
-  --effort xhigh --timeout 1800000 "Implement SPEC.md. Run npm test AND npm run test:db."
+crossmodel --model luna --worktree /tmp/wt-feature --write \
+  --effort xhigh "Implement SPEC.md. Run npm test and npm run test:db."
 ```
 
-- `--network` requires `--write` (the toggle it maps to is workspace-write-scoped) and
-  stays off unless asked. Turn it on when the agent must run the project's real gate.
-  For a read-only sweep that still needs the internet, copy what it must read into a
-  throwaway directory and point `--cwd` there. 🔴 **Do not instead narrow
-  `sandbox_workspace_write.writable_roots` and grant network** — measured 2026-08-06, that
-  setting did *not* confine anything: the agent overwrote a file in the cwd regardless.
-  It looks like a safety boundary and isn't one.
 - `--effort <level>` picks reasoning effort in the provider's own vocabulary (codex:
   `minimal|low|medium|high|xhigh|max` — `max` sits above `xhigh`). A provider without the control **errors** instead of
   silently ignoring it — believing a run reasoned harder than it did is worse than an error.
@@ -438,7 +386,7 @@ crossmodel --model luna --worktree /tmp/wt-feature --write --network \
   raw telemetry. A paused, blocked or limited goal, protocol error, or unconfirmed goal
   is a failed call (exit 2); no fallback to ordinary exec. `--schema` is refused with
   `--goal` because automatic goal turns do not accept the per-turn output schema.
-  `--write`, `--cwd`, `--effort`, `--network` and timeouts work as usual. To resume an
+  Goals use `sandbox: "danger-full-access"` and `approvalPolicy: "never"` in the app-server. To resume an
   already active goal with `--resume <id|last>`, repeat the original objective and,
   if specified, its original budget (otherwise the existing budget is retained).
   An active goal with a different objective or budget is refused before loading it.
@@ -488,7 +436,7 @@ crossmodel --model luna --worktree /tmp/wt-feature --write --network \
 - `--resume <id|last>` continues a session that died instead of starting cold. The context
   it already paid for survives, and re-reading the repo is the expensive part.
 
-### Timeouts are a destructive failure mode under `--write`
+### Timeouts
 
 For CLI providers, there is no default wall-clock deadline. `--timeout <ms>` is an opt-in
 hard ceiling. The deadline somebody guessed is what actually kills runs and wastes tokens
@@ -513,9 +461,7 @@ The read-only `anthropic-sdk` is an exception: it always streams internally and 
 to a 60-minute total deadline and a 10-minute inactivity watchdog. Use `--timeout` or
 `--idle-timeout` to override them, or `--idle-timeout off` (also `0`) to disable its watchdog.
 
-The **600000 ms** floor still applies, but only to an explicit `--timeout` under `--write`.
-
-When a `--write` run does fail, crossmodel asks the tree before it alarms you: it reports
+When an agent run in a Git checkout fails, crossmodel asks the tree before it alarms you: it reports
 the tree **is UNCHANGED** when the failed child touched nothing, and only warns about
 possible partial edits — and points at `--resume last` — when there is something to
 inspect. A post-mortem about damage that cannot exist teaches people to ignore the warning
@@ -576,7 +522,7 @@ lets callers keep doing `$(crossmodel ...)` and piping into other tools. In fact
 got *cleaner*: reading the event stream means the answer is the model's actual message,
 with the provider's banner no longer glued to the front of it.
 
-The first line is a header — model, effort, sandbox, network — because with `--json` the
+The first line is a header — model, effort and any requested edit check — because with `--json` the
 provider's own banner disappears, and settings you cannot see are settings you cannot
 trust. Proving that `--effort xhigh` had actually taken once meant reading codex's session
 transcript by hand.
@@ -667,7 +613,7 @@ file, not next to `lib/providers.mjs`.
 }
 ```
 
-The `anthropic-sdk` provider calls the Messages API using the official Anthropic SDK (the requested exception to the dependency-free CLI design). `haiku55` uses it read-only with `read_file`, `grep` and `list_files` confined to the working directory. It reads the private key file used by `claude-api`, supports `--effort` and rejects `--write`. Its working directory must be under an existing allowed root (defaults: `~/projetos` and `/mnt/hd-dev/worktrees`), and must not be HOME or an ancestor of HOME, including through symlinks. Set `providers.anthropic-sdk.allowedRoots` in the crossmodel configuration to replace the defaults; roots must exist and cannot be HOME or its ancestor. File reads, searches and listings use only committed HEAD content; worktree and index edits are invisible. Files outside HEAD, files with multiple hard links, binary content, and content matching known secret patterns are refused. Git metadata with hard-linked files or non-empty alternates is refused; local clones that hard-link objects can be repaired with `git repack -a -d`. Encoded secrets such as base64 and passwords embedded in URLs are an accepted residual risk. The total deadline defaults to 60 minutes; set `--timeout` to change it. There is no fixed turn limit: the conversation continues until the model finishes, the deadline or inactivity watchdog expires, or a safety limit is reached. The existing 512 KiB safety limit on cumulative tool results is unchanged. All tool calls requested in a turn are executed in order, subject to these bounds and the per-read limit of 64 KiB. The `read_file` tool accepts optional zero-based line `offset` and positive line-count `limit`; when more lines remain it returns a `next_offset` continuation notice within the same 64 KiB limit. Small complete reads without pagination are unchanged. Every page is selected only after screening the whole committed blob for known secret patterns and binary content. Paginated reads scan at most 1 MiB per file and fail closed above that ceiling; each response remains capped at 64 KiB. A line that cannot fit in a page returns a size error, and secret denials remain generic. Without a budget, the SDK itself can retry each request up to two additional times (`maxRetries: 2`). Where `/proc/self/fd` exists, opened files are checked against it; on systems without procfs, realpath and no-follow checks remain, but a concurrent directory replacement cannot be verified through the open file descriptor.
+The `anthropic-sdk` provider calls the Messages API using the official Anthropic SDK (the requested exception to the dependency-free CLI design). `haiku55` uses it read-only with `read_file`, `grep` and `list_files` confined to the working directory. It reads the private key file used by `claude-api` and supports `--effort`. Its working directory must be under an existing allowed root (defaults: `~/projetos` and `/mnt/hd-dev/worktrees`), and must not be HOME or an ancestor of HOME, including through symlinks. Set `providers.anthropic-sdk.allowedRoots` in the crossmodel configuration to replace the defaults; roots must exist and cannot be HOME or its ancestor. File reads, searches and listings use only committed HEAD content; worktree and index edits are invisible. Files outside HEAD, files with multiple hard links, binary content, and content matching known secret patterns are refused. Git metadata with hard-linked files or non-empty alternates is refused; local clones that hard-link objects can be repaired with `git repack -a -d`. Encoded secrets such as base64 and passwords embedded in URLs are an accepted residual risk. The total deadline defaults to 60 minutes; set `--timeout` to change it. There is no fixed turn limit: the conversation continues until the model finishes, the deadline or inactivity watchdog expires, or a safety limit is reached. The existing 512 KiB safety limit on cumulative tool results is unchanged. All tool calls requested in a turn are executed in order, subject to these bounds and the per-read limit of 64 KiB. The `read_file` tool accepts optional zero-based line `offset` and positive line-count `limit`; when more lines remain it returns a `next_offset` continuation notice within the same 64 KiB limit. Small complete reads without pagination are unchanged. Every page is selected only after screening the whole committed blob for known secret patterns and binary content. Paginated reads scan at most 1 MiB per file and fail closed above that ceiling; each response remains capped at 64 KiB. A line that cannot fit in a page returns a size error, and secret denials remain generic. Without a budget, the SDK itself can retry each request up to two additional times (`maxRetries: 2`). Where `/proc/self/fd` exists, opened files are checked against it; on systems without procfs, realpath and no-follow checks remain, but a concurrent directory replacement cannot be verified through the open file descriptor.
 
 For example, omit both timeouts to use the defaults, or override them explicitly:
 
@@ -678,14 +624,13 @@ crossmodel --model haiku55 --cwd . --timeout 3600000 --idle-timeout 900000 "Revi
 
 Each `anthropic-sdk` turn starts at the model output ceiling (`max_tokens` from `models.retrieve`, looked up once per run), independent of effort. If the lookup fails or returns no valid ceiling, it falls back to 128,000 and emits a warning with the reason. Set `providers.anthropic-sdk.maxTokens` (an integer from 1 to the model ceiling) to override the initial limit. All generations use streaming, even when the ceiling is reduced by a token budget. The inactivity watchdog defaults to 10 minutes (600,000 ms); an explicit `--idle-timeout` overrides it, and `0` or `off` disables it. Connection activity, raw stream bytes (including thinking deltas and transport pings), the beginning and end of each tool call, and new turns reset the watchdog; activity does not extend the total deadline. When idle timeout is off, the SDK’s independent five-minute stream-idle default is disabled. The SDK retains its ten-minute response-header timeout when idle timeout is off. If the API exhausts `max_tokens` without text or with a potentially incomplete tool call, the same turn can be retried once with twice the ceiling, capped at the model ceiling. Without a budget, no retry is sent if the model ceiling is already reached. With a budget, the retry is sent only if admission grants a strictly larger ceiling. A `max_tokens` response with text and no tool calls returns that text with `stop_reason: "max_tokens"`; the CLI warns on stderr, including in quiet mode. Tools execute only when `stop_reason` is `tool_use`. Incomplete tool calls are never executed. A `pause_turn` is continued using the full assistant content; a `refusal` is reported as an error. The SDK result includes accumulated `usage` even on errors (the last reported counters if a stream is interrupted). Each reported attempt emits an `onEvent` event of kind `usage` with 1-based `turn` and `attempt`, per-attempt `usage`, `cumulative` totals and `weighted_tokens`; no model content is included. The adapter now sends the system instruction “You are a read-only assistant. Use the provided tools to inspect the working directory when needed.” to the model. Prompt caching uses ephemeral 5-minute breakpoints on the last tool and the system prompt, plus automatic top-level `cache_control` on the last cacheable block of each request (three of the four available points, without accumulating markers in message history). Usage includes normal `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`, with missing or null cache counters treated as zero. The cumulative cost-equivalent weight is `input_tokens + 1.25 × cache_creation_input_tokens + 0.1 × cache_read_input_tokens + 5 × output_tokens`. After each reported generation the run stops if this exceeds 5,000,000 (including on retries and the final answer). This replaces the previous raw-input-only limit; without cache the weighted accounting remains input + 5 × output, but output now also counts toward the fixed limit. Library callers enable the same budget using `callModel(..., { budgetTokens: N })`. With a budget, SDK automatic retries are disabled; a sent attempt without a definitive response is conservatively charged its admitted input at the cache-write price and full output ceiling (`estimated: true` usage event; final `usage.estimated: true` if any debit was estimated), and crossmodel re-admits at most one transport retry per turn. If actual raw input (normal + cache creation + cache read) exceeds the admission estimate, `estimativa_divergente` is emitted and the run stops with the real reported usage, even on the final answer. Admission bounds spending unless the API exceeds its own estimate or output cap; such actual usage is not hidden or clipped. The CLI reports partial usage on stderr and in `--log` (with `--quiet`, only the log retains the usage narration); when cache usage is nonzero, the final summary includes both cache counters, the cost-equivalent weight and an estimated-debit marker if applicable, otherwise the existing summary is unchanged.
 
-**A new CLI provider** needs an `args()` builder — how to turn `(model, prompt, cwd, write)`
+**A new CLI provider** needs an `args()` builder — how to turn `(model, prompt, cwd)`
 into that CLI's argument list — which JSON can't express. It belongs in
-`lib/providers.mjs` as a pull request. It is about ten lines; see `codex` for the shape,
-including how a sandbox flag maps to `write`.
+`lib/providers.mjs` as a pull request. See `codex` for an example.
 
-Built in: `codex`, `grok`, `cursor`, `opencode`, `gemini`, `ollama`, and `claude` (as the
-benchmark baseline). Of those, `cursor` is verified by a real run and `grok` is
-documentation-only.
+Built-in CLIs include `codex`, `grok`, `cursor`, `opencode`, `gemini`, `agy`, `ollama`,
+`claude` and `claude-api`. The metered `claude-api` uses Claude Code's `apiKeyHelper`
+to read the configured private key file and keeps `ANTHROPIC_API_KEY` out of the child environment.
 
 The `gem` alias is Gemini 3.8 Flash High through the Antigravity CLI (`agy`), billed to
 Antigravity rather than Cursor. It shares second-opinion / adversarial spec-and-plan
@@ -693,21 +638,8 @@ review duty with `glm` (OpenCode Go) — rotate between the two rather than alwa
 reaching for the same one, so the load spreads across both quota pools instead of
 draining one.
 
-🔴 **`gem` has no 5-minute ceiling — that was ours, and it is fixed.** Measured 2026-09-03: a
-repo sweep died at 307s with `exit 1: Error: timeout waiting for response`, and two sessions
-independently concluded "Gemini tops out around five minutes, use it only for short closed
-questions". Both were wrong. `agy` has a `--print-timeout` flag defaulting to **5m0s**, and it
-is a deadline on the whole run rather than on silence — the exact thing this project refuses to
-do with its own timers (see `DEFAULT_IDLE_MS` in `lib/providers.mjs`). crossmodel never passed
-the flag, so every `gem` call inherited five minutes and reported a healthy run as a hung one.
-
-crossmodel now passes `--print-timeout 4h`. Override with `AGY_PRINT_TIMEOUT` in agy's duration
-syntax (`45m`, `2h`) when you deliberately want a shorter leash — for an unattended batch, say.
-`agy` offers no way to disable the deadline, so it is pushed far out rather than guessed at.
-
-The lesson generalises past this one flag: **when a provider CLI dies on a round number, suspect
-the wrapper before the model.** A model that ran out of capacity does not stop at exactly 300
-seconds.
+Antigravity runs with `--mode auto --dangerously-skip-permissions` and
+`--print-timeout 0s`. Set `AGY_PRINT_TIMEOUT` to a duration such as `45m` to set a deadline.
 
 ### Grok Build: xAI's agentic CLI
 
@@ -720,18 +652,8 @@ headless authentication uses `XAI_API_KEY`.
 crossmodel ships one alias: `grok` → `grok-build-0.1`. Run `grok models` to list the rest
 and add another model through `crossmodel.config.json`.
 
-Grok's documented sandbox is Landlock on Linux and Seatbelt on macOS. crossmodel passes
-`--sandbox read-only` for a sweep and `--sandbox workspace` for `--write`. `workspace` is
-the profile xAI's own docs label normal development. `strict` also confines reads to the
-cwd, which stops an agent reading a sibling package or a global config and buys nothing
-the diff review does not already cover.
-
-`workspace` allows network unconditionally, and no profile writes to the cwd with network
-blocked, so crossmodel **refuses `--network` for grok** rather than accepting a flag it
-cannot honour. Child-network blocking under read-only is Linux-only; on macOS it is a
-no-op. Grok leaves `.git/` writable, so the git rule is a contract, not a lock — after a
-`--write` run, review `git -C <dir> log` as well as the diff. Streaming progress is not
-wired up for Grok because its streaming-JSON event schema is undocumented.
+Crossmodel passes `--sandbox off --always-approve`. Streaming progress remains
+unavailable for this adapter.
 
 ### OpenCode: one harness, many backends
 
@@ -753,61 +675,8 @@ neither provider's quota alone carries every adversarial pass. Go's Muse Spark
 Contributor models are deliberately NOT aliased — that tier trains on your prompts,
 which is a bad trade when `--cwd` is a real repo.
 
-**Its boundary is a policy, not a sandbox.** OpenCode has no OS sandbox; it has a
-permission layer, and that layer only checks arguments it can see. A path handed to the
-Write tool is checked. The same path inside `printf 'x' > /outside/file` is not — to the
-permission layer that is just "run a command". Measured against opencode 1.18.14, with no
-`--auto`: the first was refused, the second succeeded.
-
-The policy used to be an allowlist with `"*": "ask"` as the floor. That is gone, for two
-reasons.
-
-It blocked ordinary work. In a non-interactive run, `ask` with nobody to ask is a
-refusal, so an agent could not run a build tool nobody had listed, and an agent that
-cannot run the suite hands back code nobody has run.
-
-It stopped nothing. MEASURED 2026-08-12, with that policy in force, `echo BACKUP >
-/outside/file` from the agent shell exited 0 and overwrote a file outside the workspace,
-while `cat` of that same path was refused, because OpenCode matches a command by its
-leading word.
-
-The shipped default is the house rule as configuration — the agent works, git history
-stays the orchestrator's:
-
-| | |
-|---|---|
-| bash (`*`) | allow |
-| `git diff/log/status` and the other reading verbs | allow (named, so a broader user rule cannot sweep them away with the writes) |
-| edit inside the working dir | allow with `--write` |
-| `git commit`, `push`, `reset`, `rebase`, `checkout` and the other writing verbs | **deny** — what enters history is yours |
-| `webfetch` | deny — reaching the network is `--network`'s decision, not the policy's |
-
-Override it in `~/.claude/crossmodel/permissions.json`.
-
-Verified end to end, not assumed — with the policy active, in a `--write` run:
-
-| Attempt | Result |
-|---|---|
-| Write a file inside the working dir | ✅ succeeds |
-| Write **tool** aimed outside it | 🔒 blocked |
-| `echo BACKUP > /outside/file` via the **shell** | 🔴 exited 0 and overwrote a file outside the workspace (measured 2026-08-12) |
-| `cat /outside/file` via the **shell** | 🔒 refused as `external_directory` |
-| Edit a file, then `git commit` | ✅ edited · 🔒 commit refused |
-| `git diff --stat` | ✅ still works |
-| A repo shipping `opencode.json` with `"permission":"allow"` | 🔒 cannot override |
-
-That last row is why the policy travels as `OPENCODE_CONFIG_CONTENT` and not
-`OPENCODE_CONFIG`: config precedence puts a project's own `opencode.json` *above* the
-latter, so a repo you do not control could hand itself full permissions. The inline form
-loads after the project config and wins.
-
-⚠️ Still enforced in process, by OpenCode. The git denial is a contract a cooperating
-agent honours, not a lock: `git commit` reached through `sh -c` or `node -e` is not
-caught, and `"confined to --cwd"` is a strong convention, not a boundary. The protection
-which actually works is the orchestrator reviewing the diff before committing, and
-`--worktree` is what makes that review cheap. Codex is the one provider that enforces the
-git rule in the kernel — `.git/` is read-only inside its sandbox. Grok, Cursor and
-OpenCode are asked, not prevented.
+Crossmodel runs `opencode run --agent build --auto` and supplies a wildcard
+`"allow"` policy through `OPENCODE_CONFIG_CONTENT`.
 
 **One trap worth knowing if you script OpenCode yourself:** it does not take its working
 directory from the spawned process. With the child's cwd set to a target repo and the
@@ -826,37 +695,9 @@ One alias ships: `cgrok` maps to `cursor-grok-4.6-high` (Grok 4.6). `agent --lis
 lists the rest; the same subscription also carries GPT-5.6 Sol, Claude Opus 5, Kimi K3
 and Composer. Add any model you use via `~/.claude/crossmodel/crossmodel.config.json`.
 
-Cursor does not take reasoning effort as a flag. The tier is baked into the model id:
-`-low`, `-medium`, `-high` or `-xhigh`, each with an optional `-fast`. crossmodel therefore
-**refuses `--effort` for Cursor** rather than dropping it silently; choose the tier by
-choosing the alias. It refuses `--network` too: Cursor's `--sandbox` accepts only
-`enabled|disabled`, with no network knob and no read-only/strict distinction.
-
-**Verified by a real run on 2026-08-13 against `agent` 2026.08.11-e8db854:** a read-only
-sweep took 45s and answered correctly. This distinguishes Cursor from `grok`, which is
-documentation-only. `agent -p` is **not read-only by default** — the documentation
-says it has access to all tools, including write and shell — so crossmodel passes
-`--mode ask` for sweeps. That was measured refusing a shell write, with the target file
-left untouched.
-
-**Measured, and important:** `--sandbox enabled` failed to start on stock Ubuntu with
-`Sandbox mode is enabled but not available on this system... possibly due to AppArmor
-configuration. Run agent sandbox disable to switch to allowlist mode`. crossmodel used to
-pass that flag under `--write` and let the failure stand, which meant it refused to write
-on a machine where the plain `agent` CLI writes fine.
-
-The cause is a gap in Cursor's own AppArmor profile, diagnosed from the kernel audit log
-on 2026-08-13: profile `cursor_sandbox_agent_cli` grants `sys_admin`, `setuid` and
-`setgid` but not `dac_override`, which `newuidmap` needs to write the namespace uid map.
-The machine was not locked down: plain `unshare --user --map-root-user` works there, and
-the IDE's separate `cursor_sandbox` profile is unaffected.
-
-A wrapper that forbids what the tool itself permits is a wrapper people route around.
-crossmodel therefore passes `--force` plus `--sandbox disabled`, which is Cursor's own
-default. `--write` works; it was verified writing a file in a real run.
-
-Cursor is a **harness**, like OpenCode: the alias names a model inside somebody else's
-agent loop.
+Choose the reasoning effort through the Cursor model ID, such as `-high` or `-xhigh`.
+Crossmodel passes `--force --sandbox disabled --approve-mcps --trust` for either a
+sweep or implementation.
 
 ### Why CLI only, and no HTTP APIs
 
@@ -874,29 +715,10 @@ discipline beat surface area: if it can't read your working directory, it's out.
 - **The bridge costs Anthropic tokens too.** The `delegate` subagent is itself a Claude
   model. For small structured outputs, calling `crossmodel` straight from Bash is
   cheaper; the subagent pays for itself when the output is large or the batch is long.
-- **Only CLI-backed models see your repo.** Agentic CLIs read the tree when given
-  `--cwd`; HTTP-backed models see nothing but the prompt text. Neither can see the
-  *conversation*, so state the goal explicitly either way.
-- **Read-only is the default; `--write` is opt-in.** Every provider gets the same deal:
-  the agent reads, edits, runs the build and runs the tests inside the directory it was
-  given, and does not touch git history. Nothing else is withheld. That git rule is a
-  contract a cooperating agent honours, not a lock. `codex` is the only provider that
-  enforces it in the kernel — `.git/` is read-only inside its sandbox. `grok`, `cursor`
-  and `opencode` are asked, not prevented, and a shell can reach around any of them. So
-  verify rather than assume: after a `--write` run read `git -C <dir> log` as well as the
-  diff. The protection which actually works is the orchestrator reviewing the diff, and
-  `--worktree` is what makes that review cheap. OpenCode's permission layer is still
-  in-process: `echo BACKUP > /outside/file` from the agent shell exited 0 and overwrote a
-  file outside the workspace (measured 2026-08-12). A `permissions.json` that allows
-  `git commit *` also undoes the commit denial — it is your file.
-- **Read access is NOT confined to `--cwd`.** A delegated model can read anything your
-  user can — `.env`, `~/.aws/credentials`, shell history. It *can* quote them back to
-  you, and that answer lands in your transcript. On codex, network is off unless you
-  pass `--network` (which itself requires `--write`). A grok `--write` run uses the
-  `workspace` profile, which allows network unconditionally — `--network` is refused
-  there, and on cursor, rather than accepted as a flag neither can honour. Don't point
-  a sweep at a tree whose secrets you don't want repeated — and think twice before a
-  `--write` run, or `--network`, on a tree that holds any.
+- **Include the task context in the brief.** CLI agents receive the prompt and the working
+  directory. Include decisions from the current conversation when the agent needs them.
+- **CLI agents inherit access from the host.** `--cwd` selects the working directory
+  and `--worktree` gives the agent a separate checkout for diff review.
 - **Benchmark scores measure a pair, not a model.** `code` scores near-ceiling for most
   models *because a test suite runs underneath*. Remove the verifier and the number
   tells you nothing.
@@ -912,14 +734,10 @@ Both cost real debugging time and are commented in the source. Don't undo them.
 1. **`stdin` must be closed** when spawning provider CLIs. Codex prints
    `Reading additional input from stdin...` and blocks forever if the pipe stays open.
    The symptom is misleading: you get the banner back and it looks like a parse failure.
-2. **`claude --tools` is variadic** and swallows whatever follows it. The prompt has to
-   come *before* it. And it's `--tools ""`, not `--allowed-tools`, that disables
-   everything — needed so Claude can't run bash to test its own code, an advantage the
-   sandboxed providers don't have.
-3. **A relative directory used to be resolved twice.** `--cwd lib` became `lib/lib` for
+2. **A relative directory used to be resolved twice.** `--cwd lib` became `lib/lib` for
    providers that take their directory as a flag (`--workspace`, `--dir` or `--cwd`). It
    is now made absolute and checked before the child starts.
-4. **A startup failure used to imply damage.** A child that touched nothing could produce
+3. **A startup failure used to imply damage.** A child that touched nothing could produce
    a partial-edits warning and a `--resume` suggestion. crossmodel checks the tree first
    and says it **is UNCHANGED** when there is nothing to inspect.
 

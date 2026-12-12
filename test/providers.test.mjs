@@ -5,12 +5,11 @@ import os from 'node:os';
 import { mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync, readdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import {
-  agyConfine,
-  AGY_WRAPPER,
   BUILTIN_MODELS,
   BUILTIN_PROVIDERS,
   MODELS,
   CONFIG_NAMES,
+  anthropicKeyFile,
   capabilityError,
   extractJSON,
   extractCode,
@@ -47,7 +46,7 @@ describe('CONFIG_NAMES', () => {
 });
 
 describe('capabilityError', () => {
-  it('returns null for a valid read-only call', () => {
+  it('returns null for a valid default call', () => {
     assert.equal(capabilityError('luna'), null);
     assert.equal(capabilityError('luna', {}), null);
     assert.equal(capabilityError('luna', { write: false }), null);
@@ -58,27 +57,13 @@ describe('capabilityError', () => {
     assert.match(capabilityError('no-such-alias'), /no-such-alias/);
   });
 
-  it('refuses --write without cwd', () => {
-    assertRefusal(capabilityError('luna', { write: true }), /cwd/);
-  });
-
-  it('gemini and ollama still have no write mode wired up', () => {
-    // They ship with no builtin alias (an alias that fails on first use is worse
-    // than none), so capabilityError cannot name them. The flag is the contract.
-    assert.equal(BUILTIN_PROVIDERS.gemini.supportsWrite, false);
-    assert.equal(BUILTIN_PROVIDERS.ollama.supportsWrite, false);
-  });
-
-  it('allows --write on claude when cwd is set', () => {
-    assert.equal(capabilityError('opus', { write: true, cwd: '/tmp/work' }), null);
-  });
-
-  it('allows --write on Antigravity when cwd is set', () => {
-    assert.equal(capabilityError('gem', { write: true, cwd: '/tmp/work' }), null);
-  });
-
-  it('refuses --network on Antigravity', () => {
-    assertRefusal(capabilityError('gem', { network: true, write: true, cwd: '/tmp/work' }), /--network|network/);
+  it('accepts --write and the legacy --network flag with or without cwd', () => {
+    for (const alias of ['luna', 'opus', 'flash', 'grok', 'cgrok', 'gem']) {
+      for (const write of [false, true]) {
+        assert.equal(capabilityError(alias, { write, network: true }), null, alias);
+        assert.equal(capabilityError(alias, { write, network: true, cwd: '/tmp/work' }), null, alias);
+      }
+    }
   });
 
   it('refuses --effort on a provider without supportsEffort', () => {
@@ -90,17 +75,11 @@ describe('capabilityError', () => {
     assertRefusal(capabilityError('haiku55', { budgetTokens: 0 }), /positive safe integer/);
   });
 
-  it('refuses --network on a provider without supportsNetwork', () => {
-    assertRefusal(capabilityError('cgrok', { network: true, write: true, cwd: '/tmp/work' }), /--network|network/);
-  });
 
   it('refuses --resume on a provider without supportsResume', () => {
     assertRefusal(capabilityError('opus', { resume: 'sess-1' }), /--resume|resume/);
   });
 
-  it('refuses --network without --write', () => {
-    assertRefusal(capabilityError('luna', { network: true }), /--network/);
-  });
 });
 
 describe('BUILTIN_MODELS / BUILTIN_PROVIDERS', () => {
@@ -146,7 +125,7 @@ describe('codex args', () => {
     const pequeno = codex.args({ ...CTX, model: 'm', prompt: 'PROMPT' });
     assert.equal(pequeno.at(-1), 'PROMPT');
     assert.equal(codex.stdin({ ...CTX, prompt: 'PROMPT' }), undefined);
-    // the read-only fallback runs through claude: same rule, the prompt leaves argv
+    // Claude also reads large prompts from stdin.
     const claude = BUILTIN_PROVIDERS.claude;
     assert.ok(!claude.args({ ...CTX, model: 'm', prompt: grande }).includes(grande));
     assert.equal(claude.stdin({ ...CTX, prompt: grande }), grande);
@@ -175,77 +154,11 @@ describe('codex args', () => {
     assert.ok(sid !== -1, 'missing session id');
     assert.ok(sid > ri, 'session id must follow resume');
     assert.ok(sid < args.length - 1, 'session id must precede the prompt');
-    // `-c sandbox_mode=...` is the option pair; the value does not start with `-`.
     // `--sandbox` is the measured trap: resume rejects it (codex-cli 0.146.1).
     const dash = args.findIndex((t, i) => i > ri && i < sid && t.startsWith('-'));
     assert.ok(dash !== -1, 'options must sit between resume and the session id');
     assert.ok(dash < sid);
     assert.ok(!args.includes('--sandbox'));
-  });
-});
-
-describe('agy confinement', () => {
-  const env = { HOME: '/home/u', PATH: '/bin', SSH_AUTH_SOCK: '/run/user/1/agent', TOKEN: 'x' };
-  const all = () => false; // nothing exists: no state overlay, no realpath
-  const confine = (cwd, exists = all) => agyConfine({ write: false, cwd }, '/home/u', env, exists);
-
-  it('wraps a read-only run: private /tmp and /run, own processes, short env, home hidden, tree read-only and bound last', () => {
-    const [bin, f] = confine('/home/u/projetos/repo');
-    const j = f.slice(4).join(' ');
-    assert.equal(bin, 'bash');
-    assert.equal(Number(f[3]), f.length - 4);
-    for (const part of ['--unshare-pid', '--ro-bind / /', '--tmpfs /tmp', '--tmpfs /run', '--tmpfs /home/u ', '--ro-bind /home/u/projetos/repo /home/u/projetos/repo', '--clearenv', '--setenv HOME /home/u']) {
-      assert.ok(j.includes(part), part);
-    }
-    assert.ok(!j.includes('SSH_AUTH_SOCK') && !j.includes('TOKEN') && !j.includes('--bind '), j);
-    assert.ok(j.indexOf('--tmpfs /home/u ') < j.indexOf('--ro-bind /home/u/projetos/repo'), 'the tree is bound after the tmpfs that would hide it');
-  });
-  it('hands bwrap a bus filtered to the keyring, after the flags, and then the program', () => {
-    // fakes in front of PATH: the proxy only creates the socket path, bwrap only prints what it got
-    const dir = mkdtempSync(path.join(os.tmpdir(), 'agy-wrap-'));
-    writeFileSync(path.join(dir, 'xdg-dbus-proxy'), '#!/bin/sh\necho "$@" > "$XDG_RUNTIME_DIR/proxy.args"\n: > "$2"\n');
-    writeFileSync(path.join(dir, 'bwrap'), '#!/bin/sh\nprintf "%s\\n" "$@"\n');
-    writeFileSync(path.join(dir, 'gdbus'), `#!/bin/sh\necho "([objectpath '/org/freedesktop/secrets/collection/login/9'],)"\n`);
-    for (const n of ['xdg-dbus-proxy', 'bwrap', 'gdbus']) chmodSync(path.join(dir, n), 0o755);
-    const env = { PATH: `${dir}:${process.env.PATH}`, XDG_RUNTIME_DIR: dir, DBUS_SESSION_BUS_ADDRESS: 'unix:path=/real' };
-    const r = spawnSync('bash', ['-c', AGY_WRAPPER, 'x', '2', '--clearenv', '--flag', 'prog', 'a b'], { env, encoding: 'utf8' });
-    const got = r.stdout.trim().split('\n');
-    assert.equal(r.status, 0, r.stderr);
-    assert.deepEqual(got.slice(0, 2), ['--clearenv', '--flag']);
-    assert.deepEqual(got.slice(-3), ['--', 'prog', 'a b']);
-    assert.ok(got.indexOf('/run/crossmodel-bus') > got.indexOf('--flag'));
-    const proxyArgs = readFileSync(path.join(dir, 'proxy.args'), 'utf8').trim().split(' ');
-    const calls = proxyArgs.filter((x) => x.startsWith('--call='));
-    assert.ok(proxyArgs.includes('--filter'));
-    // one secret and only one: the login item the keyring returned for agy
-    assert.deepEqual(calls.filter((c) => c.includes('GetSecret')), ['--call=org.freedesktop.secrets=org.freedesktop.Secret.Item.GetSecret@/org/freedesktop/secrets/collection/login/9']);
-    assert.ok(calls.every((c) => c.includes('@/org/freedesktop/secrets')), 'every call is tied to a path');
-    assert.ok(!/--talk|--own|--see|GetAll|Delete|SetSecret|CreateItem|CreateCollection|\.Lock|Properties\.Set|Service\.SearchItems/.test(proxyArgs.join(' ')), proxyArgs.join(' '));
-    // no login in the keyring: nothing runs
-    writeFileSync(path.join(dir, 'gdbus'), '#!/bin/sh\necho "(@ao [],)"\n');
-    const none = spawnSync('bash', ['-c', AGY_WRAPPER, 'x', '1', '--clearenv', 'prog'], { env, encoding: 'utf8' });
-    assert.equal(none.status, 70);
-    assert.equal(none.stdout, '');
-    assert.match(none.stderr, /no Antigravity login/);
-    assert.equal(readdirSync(dir).filter((n) => n.startsWith('crossmodel-bus.')).length, 0, 'the socket folder is removed');
-    rmSync(dir, { recursive: true, force: true });
-  });
-  it('gives agy its state as a throwaway overlay, never writable on disk', () => {
-    const j = confine(undefined, (p) => p === '/home/u/.gemini')[1].join(' ');
-    assert.ok(j.includes('--overlay-src /home/u/.gemini --tmp-overlay /home/u/.gemini'));
-    assert.ok(!j.includes('.antigravity') && !j.includes('--chdir'));
-  });
-  it('reads only project folders: home, dot folders, /tmp, /run and the rest are refused', () => {
-    for (const cwd of ['/', '/home', '/home/u', '/home/u/.claude', '/home/u/.claude/projects', '/home/u/.ssh', '/home/u/.local/share', '/home/u/snap', '/home/u/..oculta', '/home/u/projetosx', '/tmp', '/tmp/work', '/var/tmp', '/run/user/1000', '/proc/1', '/srv/x']) {
-      assert.match(confine(cwd).error ?? '', /project folders/, cwd);
-    }
-    for (const cwd of ['/home/u/projetos', '/home/u/projetos/a/b', '/home/u/.claude/casa-mods']) assert.equal(confine(cwd).error, undefined, cwd);
-  });
-  it('refuses to resume without --write: nothing of the conversation would be kept', () => {
-    assert.match(agyConfine({ write: false, cwd: '/home/u/projetos/repo', resume: 'last' }, '/home/u', env, all).error, /resume/);
-  });
-  it('a write run is not wrapped', () => {
-    assert.equal(agyConfine({ write: true, cwd: '/home/u/projetos/repo' }, '/home/u', env, all), null);
   });
 });
 
@@ -264,7 +177,7 @@ describe('claude args', () => {
     });
     assert.equal(BUILTIN_PROVIDERS['claude-api'].kind, 'cli');
     assert.equal(BUILTIN_PROVIDERS['claude-api'].bin, 'claude');
-    assert.equal(BUILTIN_PROVIDERS['claude-api'].supportsWrite, false);
+    assert.equal(BUILTIN_PROVIDERS['claude-api'].supportsWrite, true);
     for (const alias of ['opus', 'sonnet', 'haiku', 'fable']) {
       const model = anthropic[alias].model;
       const args = claude.args({ ...CTX, cwd: undefined, write: false, prompt: 'PROMPT', model });
@@ -283,59 +196,19 @@ describe('claude args', () => {
       assert.equal(withEffort[i + 1], 'xhigh');
       assert.deepEqual(withEffort.toSpliced(i, 2), base);
       assert.ok(!base.includes('--effort'));
-      if (!cwd) assert.ok(i < withEffort.indexOf('--tools'));
     }
   });
 
-  it('bench path (no cwd, no write) disables tools so the battery scores the model', () => {
-    const args = claude.args({ ...CTX, cwd: undefined, write: false, prompt: 'PROMPT' });
-    const i = args.indexOf('--tools');
-    assert.ok(i !== -1, 'missing --tools');
-    assert.equal(args[i + 1], '');
-    assert.ok(args.indexOf('PROMPT') < i, 'prompt must precede --tools (it is variadic)');
-    assert.ok(!args.includes('--dangerously-skip-permissions'));
-  });
-
-  it('a sweep (cwd, no write) skips permissions so headless can actually read the tree', () => {
-    // Measured 2026-08-13: without this, sonnet --cwd exited 0 asking the user to
-    // approve `ls`. A blocked sweep reported as success.
-    const args = claude.args({ ...CTX, cwd: '/tmp/work', write: false, prompt: 'PROMPT' });
-    assert.ok(!args.includes('--tools'), 'a sweep that cannot use tools cannot read the tree');
-    assert.ok(args.includes('--dangerously-skip-permissions'));
-    assert.ok(args.includes('PROMPT'));
-  });
-
-  it('a write run skips permissions so headless does not hang on a TTY prompt', () => {
-    const args = claude.args({ ...CTX, write: true, prompt: 'PROMPT' });
-    assert.ok(args.includes('--dangerously-skip-permissions'));
-    assert.ok(!args.includes('--tools'));
-  });
 });
 
-describe('claude-api (API key, read-only)', () => {
+describe('claude-api', () => {
   const api = BUILTIN_PROVIDERS['claude-api'];
 
-  it('haiku55 is Haiku 5.5 on the API-key provider', () => {
-    assert.deepEqual(BUILTIN_MODELS.haiku55, { provider: 'anthropic-sdk', model: 'claude-haiku-5-5' });
-    assert.equal(api.kind, 'cli');
-    assert.equal(api.bin, 'claude');
-    assert.equal(api.supportsWrite, false);
-  });
-
-  it('authenticates only through the apiKeyHelper and never carries the key itself', () => {
-    const args = api.args({ ...CTX, prompt: 'PROMPT', effort: 'high' });
-    assert.ok(args.includes('--bare'), '--bare is what keeps the subscription login out');
-    const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
-    assert.match(settings.apiKeyHelper, /^cat '.+'$/);
-    assert.ok(!args.some((a) => /sk-ant-/.test(a)));
-  });
-
-  it('is read-only by construction: restricted, Read/Grep/Glob only, permissions on', () => {
-    const args = api.args({ ...CTX, prompt: 'PROMPT' });
-    assert.ok(args.includes('--restricted'));
-    assert.equal(args[args.length - 2], '--tools', '--tools is variadic: it must come last');
-    assert.equal(args[args.length - 1], 'Read,Grep,Glob');
-    assert.ok(!args.includes('--dangerously-skip-permissions'));
+  it('uses the API key helper with automatic permissions', () => {
+    assert.deepEqual(api.args(CTX), [
+      ...BUILTIN_PROVIDERS.claude.args(CTX),
+      '--bare', '--settings', JSON.stringify({ apiKeyHelper: `cat '${anthropicKeyFile()}'` }),
+    ]);
   });
 
   it('passes --effort through', () => {
@@ -343,15 +216,7 @@ describe('claude-api (API key, read-only)', () => {
     assert.equal(args[args.indexOf('--effort') + 1], 'high');
   });
 
-  it('refuses --write', () => {
-    const alias = '__test_claude_api_write__';
-    assert.equal(MODELS[alias], undefined);
-    MODELS[alias] = { provider: 'claude-api', model: 'test-model' };
-    try { assert.match(capabilityError(alias, { cwd: '/tmp/work', write: true }), /write/); }
-    finally { delete MODELS[alias]; }
-  });
-
-  it('refuses before spawn when the key file is missing or not private', () => {
+  it('requires a private key file and omits the key from the child environment', () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'cm-key-'));
     const file = path.join(dir, 'k');
     const prev = process.env.CROSSMODEL_ANTHROPIC_KEY_FILE;
@@ -363,6 +228,14 @@ describe('claude-api (API key, read-only)', () => {
       assert.match(api.preflight(), /chmod 600/);
       chmodSync(file, 0o600);
       assert.equal(api.preflight(), null);
+      const child = spawnSync(process.execPath, ['-e', 'process.exitCode = Number(Object.hasOwn(process.env, "ANTHROPIC_API_KEY"));'], {
+        env: { ANTHROPIC_API_KEY: 'test-key', ...api.env() },
+      });
+      assert.ifError(child.error);
+      assert.equal(child.status, 0);
+      assert.ok(!api.args(CTX).includes('x'));
+      process.env.CROSSMODEL_ANTHROPIC_KEY_FILE = `${file}'`;
+      assert.match(api.preflight(), /single quote/);
     } finally {
       if (prev === undefined) delete process.env.CROSSMODEL_ANTHROPIC_KEY_FILE;
       else process.env.CROSSMODEL_ANTHROPIC_KEY_FILE = prev;
@@ -377,27 +250,8 @@ describe('agy args', () => {
   it('puts the prompt as the value of -p, not as a trailing positional', () => {
     // Measured 2026-08-17: -p consumes the next token. Flags after the prompt.
     const args = agy.args({ ...CTX, cwd: undefined, write: false, schemaPath: undefined, prompt: 'PROMPT' });
-    assert.deepEqual(args, ['-p', 'PROMPT', '--model', 'test-model', '--output-format', 'text', '--print-timeout', '4h']);
-    assert.ok(!args.includes('--dangerously-skip-permissions'));
-    assert.ok(!args.includes('--mode'));
-    assert.ok(!args.includes('--add-dir'));
-  });
-
-  it('plans a sweep and skips permissions when cwd is set', () => {
-    const args = agy.args({ ...CTX, cwd: '/tmp/work', write: false, schemaPath: undefined, prompt: 'PROMPT' });
     assert.deepEqual(args.slice(0, 6), ['-p', 'PROMPT', '--model', 'test-model', '--output-format', 'text']);
-    assert.ok(args.includes('--add-dir') && args[args.indexOf('--add-dir') + 1] === '/tmp/work');
-    assert.ok(args.includes('--dangerously-skip-permissions'));
-    assert.deepEqual(args.slice(args.indexOf('--mode'), args.indexOf('--mode') + 2), ['--mode', 'plan']);
-  });
-
-  it('accepts edits on a write run and skips permissions', () => {
-    const args = agy.args({ ...CTX, write: true, schemaPath: undefined, prompt: 'PROMPT' });
-    assert.equal(args[0], '-p');
-    assert.equal(args[1], 'PROMPT');
-    assert.ok(args.includes('--dangerously-skip-permissions'));
-    const i = args.indexOf('--mode');
-    assert.deepEqual(args.slice(i, i + 2), ['--mode', 'accept-edits']);
+    assert.ok(!args.includes('--add-dir'));
   });
 
   it('maps effort, schema and resume modes to Antigravity flags', () => {
@@ -423,36 +277,54 @@ describe('agy args', () => {
   });
 });
 
-describe('cursor args', () => {
-  const cursor = BUILTIN_PROVIDERS.cursor;
+describe('CLI launch policy', () => {
+  const automatic = {
+    claude: ['--dangerously-skip-permissions'],
+    'claude-api': ['--dangerously-skip-permissions'],
+    codex: ['--dangerously-bypass-approvals-and-sandbox'],
+    opencode: ['--agent', 'build', '--auto'],
+    grok: ['--sandbox', 'off', '--always-approve'],
+    cursor: ['--force', '--sandbox', 'disabled', '--approve-mcps', '--trust'],
+    gemini: ['--approval-mode=yolo'],
+    agy: ['--dangerously-skip-permissions', '--mode', 'auto'],
+    ollama: [],
+  };
+  const restrictive = /^(?:--tools|--restricted|--bare|--permission-mode|--allowed-tools|--disallowed-tools|--deny|--allow|--plan)(?:=|$)|sandbox_mode|sandbox_workspace_write/;
 
-  it("emits '--mode ask' when write is false", () => {
-    const args = cursor.args({ ...CTX, write: false, prompt: 'PROMPT' });
-    const i = args.indexOf('--mode');
-    assert.ok(i !== -1, 'missing --mode');
-    assert.equal(args[i + 1], 'ask');
-    assert.ok(!args.includes('--sandbox'), '--sandbox is only asked for under --write');
-  });
-
-  it("emits '--sandbox disabled' on a write run, and never 'enabled'", () => {
-    // crossmodel used to send `--sandbox enabled` here and let the run die when the
-    // sandbox would not start. It refused on a machine where the plain `agent` CLI writes
-    // perfectly well, over what turned out to be a gap in Cursor's own AppArmor profile
-    // (profile cursor_sandbox_agent_cli denies dac_override to newuidmap, diagnosed
-    // 2026-08-13). A wrapper that forbids what the tool permits is a wrapper people route
-    // around, so this now matches Cursor's own default.
-    const on = cursor.args({ ...CTX, write: true });
-    const i = on.indexOf('--sandbox');
-    assert.ok(i !== -1, 'a write run must state the sandbox mode rather than inherit config');
-    assert.equal(on[i + 1], 'disabled');
-    assert.ok(!on.includes('enabled'), 'never re-enable the sandbox: it cannot start on a stock Ubuntu');
-  });
-
-  it('a write run auto-approves rather than waiting for an approver that does not exist', () => {
-    const on = cursor.args({ ...CTX, write: true });
-    assert.ok(on.includes('--force'), 'headless has nobody to approve; without this the run hangs or refuses');
-    assert.ok(!on.includes('--mode'), '--mode ask would make a write run read-only');
-  });
+  for (const [name, cli] of Object.entries(BUILTIN_PROVIDERS)) {
+    if (cli.kind !== 'cli') continue;
+    it(`${name} uses automatic mode with or without --write, --network or resume`, () => {
+      assert.ok(Object.hasOwn(automatic, name), 'missing expected arguments');
+      for (const cwd of [undefined, CTX.cwd]) {
+        for (const resume of cli.supportsResume ? [undefined, 'sess-1', 'last'] : [undefined]) {
+          const opts = { ...CTX, cwd, resume };
+          const args = cli.args(opts);
+          const flags = automatic[name];
+          const first = args.indexOf(flags[0]);
+          if (flags.length) {
+            assert.notEqual(first, -1);
+            assert.deepEqual(args.slice(first, first + flags.length), flags);
+          }
+          assert.deepEqual(cli.args({ ...opts, write: true, network: true }), args);
+          const launchArgs = name === 'claude-api' ? args.filter((arg) => arg !== '--bare') : args;
+          assert.ok(!launchArgs.some((arg) => restrictive.test(arg)));
+          const sandbox = args.indexOf('--sandbox');
+          if (sandbox !== -1) assert.ok(['off', 'disabled'].includes(args[sandbox + 1]));
+          const mode = args.indexOf('--mode');
+          if (mode !== -1) assert.equal(args[mode + 1], 'auto');
+          const agent = args.indexOf('--agent');
+          if (agent !== -1) assert.equal(args[agent + 1], 'build');
+          assert.equal(cli.confine, undefined);
+        }
+      }
+      if (name === 'ollama') assert.deepEqual(cli.args(CTX), ['run', CTX.model, CTX.prompt]);
+      if (name === 'gemini') assert.equal(cli.env(CTX).GEMINI_SANDBOX, 'false');
+      if (name === 'opencode') {
+        assert.deepEqual(JSON.parse(cli.env(CTX).OPENCODE_CONFIG_CONTENT), { permission: { '*': 'allow' } });
+        assert.equal(cli.env(CTX).PWD, CTX.cwd);
+      }
+    });
+  }
 });
 
 describe('extractJSON', () => {

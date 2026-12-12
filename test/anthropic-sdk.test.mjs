@@ -535,7 +535,7 @@ test('tool loop reads only allowed files', async () => {
     await server((body, res) => { if (!n++) reply(res, call(name, { path: file }), 'tool_use'); else { const result = body.messages.at(-1).content[0]; if (expected) assert.equal(result.content, expected); else { assert.equal(result.is_error, true); assert.doesNotMatch(result.content, /SECRET/); } reply(res, [{ type: 'text', text: 'done' }]); } }, async baseURL => assert.equal((await runAnthropic({ ...opts, baseURL })).ok, true));
   }
 });
-test('key preflight, write refusal, and alias', () => {
+test('key preflight, compatibility flags, and alias', () => {
   const previous = process.env.CROSSMODEL_ANTHROPIC_KEY_FILE;
   process.env.CROSSMODEL_ANTHROPIC_KEY_FILE = keyFile;
   try {
@@ -543,8 +543,7 @@ test('key preflight, write refusal, and alias', () => {
   writeFileSync(keyFile, '', { mode: 0o600 }); assert.match(capabilityError('haiku55', { cwd: root }), /empty/);
   writeFileSync(keyFile, key); chmodSync(keyFile, 0o644); assert.match(capabilityError('haiku55', { cwd: root }), /chmod 600/);
   chmodSync(keyFile, 0o600); assert.equal(capabilityError('haiku55', { cwd: root }), null);
-  const refusal = capabilityError('haiku55', { cwd: root, write: true });
-  assert.ok(refusal && /write/.test(refusal), 'anthropic-sdk must refuse --write');
+  assert.equal(capabilityError('haiku55', { cwd: root, write: true, network: true }), null);
   assert.equal(BUILTIN_MODELS.haiku55.provider, 'anthropic-sdk');
   } finally { if (previous === undefined) delete process.env.CROSSMODEL_ANTHROPIC_KEY_FILE; else process.env.CROSSMODEL_ANTHROPIC_KEY_FILE = previous; }
 });

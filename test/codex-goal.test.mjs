@@ -18,6 +18,11 @@ const trace = (entry) => fs.appendFileSync(process.env.GOAL_TRACE, JSON.stringif
 const argv = process.argv.slice(2);
 trace({argv, cwd:process.cwd()});
 if (argv[0] === 'exec') {
+  if (process.env.GOAL_SCENARIO === 'plainWrite') {
+    fs.writeFileSync('example.txt', 'edited');
+    trace({ edited: fs.readFileSync('example.txt', 'utf8') });
+    fs.writeSync(1, JSON.stringify({type:'item.completed',item:{type:'file_change',changes:[{path:'example.txt'}]}}) + '\n');
+  }
   fs.writeSync(1,JSON.stringify({type:'thread.started',thread_id:'plain-thread'})+'\n');
   fs.writeSync(1,JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'plain answer'}})+'\n');
   fs.writeSync(1,JSON.stringify({type:'turn.completed',usage:{input_tokens:3,output_tokens:2}})+'\n');
@@ -337,7 +342,7 @@ describe('codex goal CLI', () => {
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(r.requests[0].argv, ['app-server','--listen','stdio://','--enable','goals','-c','model_reasoning_effort=high']);
     const start = r.requests.find(x => x.method==='thread/start');
-    assert.deepEqual(start.params, {cwd:r.dir,model:'gpt-5.6-luna',sandbox:'read-only',approvalPolicy:'never',config:{model_reasoning_effort:'high'}});
+    assert.deepEqual(start.params, {cwd:r.dir,model:'gpt-5.6-luna',sandbox:'danger-full-access',approvalPolicy:'never',config:{model_reasoning_effort:'high'}});
     const set = r.requests.find(x => x.method==='thread/goal/set');
     assert.deepEqual(set.params,{threadId:'goal-thread',objective:OBJECTIVE,tokenBudget:321,status:'active',origin:'user'});
     assert.equal(r.requests.filter(x=>x.method==='turn/start').length,0);
@@ -354,17 +359,32 @@ describe('codex goal CLI', () => {
   it('without --goal preserves the exact exec invocation (even /goal is just text)', () => {
     const r = invoke(['--model','luna','--effort','high','/goal']);
     assert.equal(r.status,0,r.stderr);
-    assert.deepEqual(r.requests,[{argv:['exec','--sandbox','read-only','--skip-git-repo-check','-m','gpt-5.6-luna','--json','-c','model_reasoning_effort=high','/goal '+OBJECTIVE],cwd:r.dir}]);
+    assert.deepEqual(r.requests,[{argv:['exec','--dangerously-bypass-approvals-and-sandbox','--skip-git-repo-check','-m','gpt-5.6-luna','--json','-c','model_reasoning_effort=high','/goal '+OBJECTIVE],cwd:r.dir}]);
     assert.equal(r.events.length,0);
     assert.equal(r.stdout,'plain answer');
   });
 
-  it('preserves write scope, network, effort, timeout and explicit resume', () => {
+  it('starts default, --write and resumed exec runs with full access', () => {
+    const launch = ['--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check',
+      '-m', 'gpt-5.6-luna', '--json'];
+    for (const [options, expected] of [
+      [[], ['exec', ...launch]],
+      [['--write', '--network'], ['exec', ...launch]],
+      [['--resume', 'plain-thread'], ['exec', 'resume', ...launch, 'plain-thread']],
+    ]) {
+      const r = invoke(['--model', 'luna', ...options], 'plainWrite');
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(r.requests, [{ argv: [...expected, OBJECTIVE], cwd: r.dir }, { edited: 'edited' }]);
+      assert.equal(r.stdout, 'plain answer');
+    }
+  });
+
+  it('resumes a goal with full access and preserves cwd, effort and timeout', () => {
     const r = invoke(['--model','luna','--goal','--write','--cwd','.','--network','--effort','high','--timeout','600000','--resume','goal-thread']);
     assert.equal(r.status,0,r.stderr);
-    assert.deepEqual(r.requests[0].argv,['app-server','--listen','stdio://','--enable','goals','-c','model_reasoning_effort=high','-c','sandbox_workspace_write.network_access=true']);
+    assert.deepEqual(r.requests[0].argv,['app-server','--listen','stdio://','--enable','goals','-c','model_reasoning_effort=high']);
     const resume = r.requests.find(x=>x.method==='thread/resume');
-    assert.deepEqual(resume.params,{threadId:'goal-thread',excludeTurns:true,cwd:r.dir,model:'gpt-5.6-luna',sandbox:'workspace-write',approvalPolicy:'never',config:{model_reasoning_effort:'high'}});
+    assert.deepEqual(resume.params,{threadId:'goal-thread',excludeTurns:true,cwd:r.dir,model:'gpt-5.6-luna',sandbox:'danger-full-access',approvalPolicy:'never',config:{model_reasoning_effort:'high'}});
     assert.equal('tokenBudget' in r.requests.find(x=>x.method==='thread/goal/set').params,false);
   });
 
